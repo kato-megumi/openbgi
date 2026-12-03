@@ -29,6 +29,9 @@
 #include <cpuid.h>
 #include <x86intrin.h>
 #define BGI_X86 1
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_AMD64))
+#include <intrin.h>
+#define BGI_X86 1
 #endif
 
 #endif

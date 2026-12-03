@@ -217,7 +217,8 @@ else ifeq ($(PLATFORM),win32)
   endif
   EXE     := .exe
   OS_SRC  := $(wildcard src/host/win32/*.c)
-  LDLIBS  += -lgdi32 -luser32 -lwinmm -limm32 -lcomctl32 -lole32 -loleaut32 -lshell32 -ladvapi32 -lcomdlg32 -luuid -lstrmiids
+  # (-static: ffmpeg's clocks come from winpthreads in a MinGW with POSIX threads, whose DLL is not part of Windows)
+  LDLIBS  += -static -lgdi32 -luser32 -lwinmm -limm32 -lcomctl32 -lole32 -loleaut32 -lshell32 -ladvapi32 -lcomdlg32 -luuid -lstrmiids
   CFLAGS  += -DBGI_WIN32
   LDFLAGS += -mwindows
 else ifeq ($(PLATFORM),haiku)

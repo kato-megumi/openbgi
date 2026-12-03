@@ -1,0 +1,61 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Build OpenBGI (MSVC x64)",
+			"type": "shell",
+			"command": "python",
+			"args": [
+				"${workspaceFolder}/.vscode/build_msvc.py",
+				"--arch",
+				"x64",
+				"--config",
+				"Release"
+			],
+			"group": {
+				"kind": "build",
+				"isDefault": true
+			},
+			"problemMatcher": "$msCompile"
+		},
+		{
+			"label": "Build OpenBGI (MSVC x64 Debug)",
+			"type": "shell",
+			"command": "python",
+			"args": [
+				"${workspaceFolder}/.vscode/build_msvc.py",
+				"--arch",
+				"x64",
+				"--config",
+				"Debug"
+			],
+			"group": "build",
+			"problemMatcher": "$msCompile"
+		},
+		{
+			"label": "Build OpenBGI (MSVC x86)",
+			"type": "shell",
+			"command": "python",
+			"args": [
+				"${workspaceFolder}/.vscode/build_msvc.py",
+				"--arch",
+				"x86",
+				"--config",
+				"Release"
+			],
+			"group": "build",
+			"problemMatcher": "$msCompile"
+		},
+		{
+			"label": "Clean OpenBGI (MSVC)",
+			"type": "shell",
+			"command": "python",
+			"args": [
+				"${workspaceFolder}/.vscode/build_msvc.py",
+				"--clean"
+			],
+			"group": "build",
+			"problemMatcher": []
+		}
+	]
+}

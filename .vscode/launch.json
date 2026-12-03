@@ -1,0 +1,27 @@
+{
+	"version": "0.2.0",
+	"configurations": [
+		{
+			"name": "Debug OpenBGI (MSVC x64)",
+			"type": "cppvsdbg",
+			"request": "launch",
+			"program": "${workspaceFolder}/bin/windows/openbgi-x86_64.exe",
+			"args": [],
+			"cwd": "${workspaceFolder}",
+			"console": "integratedTerminal",
+			"preLaunchTask": "Build OpenBGI (MSVC x64 Debug)"
+		},
+		{
+			"name": "Debug OpenBGI CLI (MSVC x64)",
+			"type": "cppvsdbg",
+			"request": "launch",
+			"program": "${workspaceFolder}/bin/windows/openbgi-x86_64.com",
+			"args": [
+				"help"
+			],
+			"cwd": "${workspaceFolder}",
+			"console": "integratedTerminal",
+			"preLaunchTask": "Build OpenBGI (MSVC x64 Debug)"
+		}
+	]
+}
