@@ -62,6 +62,20 @@ int OS_UserName(char* buf, size_t n)
 int OS_Cpuid(uint32_t leaf, uint32_t out[4])
 {
 #ifdef BGI_X86
+#ifdef _MSC_VER
+	int r[4];
+	uint32_t maxLeaf;
+	__cpuid(r, (int)(leaf & 0x80000000u));
+	maxLeaf = (uint32_t)r[0];
+	if(!maxLeaf || (leaf & 0x80000000u) != (maxLeaf & 0x80000000u) || maxLeaf < leaf)
+		return 0;
+	__cpuidex(r, (int)leaf, 0);
+	out[0] = (uint32_t)r[0];
+	out[1] = (uint32_t)r[1];
+	out[2] = (uint32_t)r[2];
+	out[3] = (uint32_t)r[3];
+	return 1;
+#else
 	unsigned a, b, c, d;
 	if(!__get_cpuid_max(leaf & 0x80000000u, NULL) || __get_cpuid_max(leaf & 0x80000000u, NULL) < (leaf & 0x7fffffffu))
 		return 0;
@@ -71,6 +85,7 @@ int OS_Cpuid(uint32_t leaf, uint32_t out[4])
 	out[2] = c;
 	out[3] = d;
 	return 1;
+#endif
 #else
 	BGI_UNUSED(leaf);
 	BGI_UNUSED(out);
@@ -82,9 +97,15 @@ int OS_Cpuid(uint32_t leaf, uint32_t out[4])
 uint64_t OS_ReadTsc(void)
 {
 #ifdef BGI_X86
+#ifdef _MSC_VER
+	int r[4];
+	__cpuid(r, 0);
+	return __rdtsc();
+#else
 	unsigned a, b, c, d;
 	__cpuid(0, a, b, c, d); // serialise, as the original does before rdtsc
 	return __rdtsc();
+#endif
 #else
 	return 0;
 #endif

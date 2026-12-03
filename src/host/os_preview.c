@@ -78,6 +78,36 @@ void OsPreview_HostFree(OpenBGI_Host_t* host)
 
 #else
 
+// the cancel flag and worker state shared with the launcher's thread: acquire loads, release stores
+#if defined(__GNUC__)
+#define AtomicLoad(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define AtomicStore(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#elif defined(_MSC_VER)
+#include <intrin.h>
+static int AtomicLoad(const int* p)
+{
+	int v = *(const volatile int*)p;
+#if defined(_M_ARM64) || defined(_M_ARM)
+	__dmb(0xB);
+#else
+	_ReadWriteBarrier();
+#endif
+	return v;
+}
+static void AtomicStore(int* p, int v)
+{
+#if defined(_M_ARM64) || defined(_M_ARM)
+	__dmb(0xB);
+#else
+	_ReadWriteBarrier();
+#endif
+	*(volatile int*)p = v;
+}
+#else
+#define AtomicLoad(p)     (*(const volatile int*)(p))
+#define AtomicStore(p, v) (*(volatile int*)(p) = (v))
+#endif
+
 #define PREVIEW_MENU    3           // so many things to click in the picture: the title's menu is there
 #define PREVIEW_CHECK   100         // .. looked for this often,
 #define PREVIEW_SEEK    15000       // .. for this long of the game's time at most; the keys are held until then
@@ -146,7 +176,7 @@ typedef struct Preview
  * no file then, and what comes of that is thrown away. */
 static int Cancelled(const Preview_t* p)
 {
-	return p->cancel && __atomic_load_n(p->cancel, __ATOMIC_ACQUIRE);
+	return p->cancel && AtomicLoad(p->cancel);
 }
 
 static MemFile_t* MemFind(Preview_t* p, const char* key)
@@ -1419,7 +1449,7 @@ int OsPreview_Run(const char* cmdLine, int want, const int* cancel, OsPreviewRes
 		while((want & OPENBGI_PREVIEW_PICTURE) && boxes <= PREVIEW_BOXES && (seeking || p->now - from < PREVIEW_LAST))
 		{
 			uint32_t d;
-			if(__atomic_load_n(cancel, __ATOMIC_ACQUIRE))
+			if(AtomicLoad(cancel))
 			{
 				started = 0;
 				break;
@@ -1573,7 +1603,7 @@ static void RunThread(void* arg)
 {
 	BGI_UNUSED(arg);
 	OsPreview_Run(gRun.cmd, gRun.want, &gRun.w.cancel, &gRun.result);
-	__atomic_store_n(&gRun.w.state, JOB_DONE, __ATOMIC_RELEASE);
+	AtomicStore(&gRun.w.state, JOB_DONE);
 }
 
 static void ReadThread(void* arg)
@@ -1581,16 +1611,16 @@ static void ReadThread(void* arg)
 	uint32_t began = OS_TicksMs();
 	int i;
 	BGI_UNUSED(arg);
-	for(i = 0; i < gRead.workCount && !__atomic_load_n(&gRead.w.cancel, __ATOMIC_ACQUIRE); i++)
+	for(i = 0; i < gRead.workCount && !AtomicLoad(&gRead.w.cancel); i++)
 	{
 		if(i && OS_TicksMs() - began >= JOB_TURN)
 			break; // a drive that takes its time: one piece at a time
 		OpenBGI_JobRun(gRead.work[i], gRead.reader);
-		if(__atomic_load_n(&gRead.w.cancel, __ATOMIC_ACQUIRE))
+		if(AtomicLoad(&gRead.w.cancel))
 			break; // cut short: it may have found less than there is, so it does not count as done
-		__atomic_store_n(&gRead.workRan, i + 1, __ATOMIC_RELEASE);
+		AtomicStore(&gRead.workRan, i + 1);
 	}
-	__atomic_store_n(&gRead.w.state, JOB_DONE, __ATOMIC_RELEASE);
+	AtomicStore(&gRead.w.state, JOB_DONE);
 }
 
 static int WorkerStart(Worker_t* w, void (*fn)(void*), int priority)
@@ -1606,7 +1636,7 @@ static int WorkerStart(Worker_t* w, void (*fn)(void*), int priority)
 // the thread joined; 1 when there was one
 static int WorkerEnd(Worker_t* w)
 {
-	if(__atomic_load_n(&w->state, __ATOMIC_ACQUIRE) == JOB_NONE)
+	if(AtomicLoad(&w->state) == JOB_NONE)
 		return 0;
 	OS_ThreadJoin(w->thread);
 	w->thread = NULL;
@@ -1625,7 +1655,7 @@ static void RunFree(void)
 // the reading the thread has done so far, to the launcher's engine: the program goes on with it
 static void WorkGive(void)
 {
-	int ran = __atomic_load_n(&gRead.workRan, __ATOMIC_ACQUIRE);
+	int ran = AtomicLoad(&gRead.workRan);
 	while(gRead.workGiven < ran)
 		OpenBGI_JobDone(gRead.owner, gRead.work[gRead.workGiven++]);
 }
@@ -1642,7 +1672,7 @@ static void WorkBack(void)
 // the program's reading: what is done goes back to it, the next pieces go out
 static void ReadPoll(OpenBGI_t* o)
 {
-	int state = __atomic_load_n(&gRead.w.state, __ATOMIC_ACQUIRE);
+	int state = AtomicLoad(&gRead.w.state);
 	if(state == JOB_RUNNING)
 	{
 		WorkGive();
@@ -1681,7 +1711,7 @@ static void ReadPoll(OpenBGI_t* o)
 // the runs for the first pictures: what the one that ended brought goes to the launcher, the next begins
 static void RunPoll(OpenBGI_t* o)
 {
-	int state = __atomic_load_n(&gRun.w.state, __ATOMIC_ACQUIRE);
+	int state = AtomicLoad(&gRun.w.state);
 	if(state == JOB_RUNNING)
 		return;
 	if(state == JOB_DONE)
@@ -1714,8 +1744,8 @@ void OsPreview_Poll(OpenBGI_t* o)
 
 void OsPreview_Stop(void)
 {
-	__atomic_store_n(&gRead.w.cancel, 1, __ATOMIC_RELEASE);
-	__atomic_store_n(&gRun.w.cancel, 1, __ATOMIC_RELEASE);
+	AtomicStore(&gRead.w.cancel, 1);
+	AtomicStore(&gRun.w.cancel, 1);
 	if(WorkerEnd(&gRead.w))
 		WorkBack();
 	if(WorkerEnd(&gRun.w))

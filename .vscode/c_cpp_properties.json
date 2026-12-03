@@ -1,0 +1,25 @@
+{
+	"configurations": [
+		{
+			"name": "Win32-MSVC",
+			"includePath": [
+				"${workspaceFolder}/include",
+				"${workspaceFolder}/src/include",
+				"${workspaceFolder}/src"
+			],
+			"defines": [
+				"_CRT_SECURE_NO_WARNINGS",
+				"BGI_WIN32",
+				"BGI_USE_STB_VORBIS",
+				"BGI_LAUNCHER",
+				"BGI_GL",
+				"BGI_SHADERS",
+				"BGI_ICON",
+				"BGI_TOOLS"
+			],
+			"cStandard": "c11",
+			"intelliSenseMode": "windows-msvc-x64"
+		}
+	],
+	"version": 4
+}
