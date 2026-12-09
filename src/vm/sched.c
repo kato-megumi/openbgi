@@ -52,6 +52,8 @@
 #include "bgi/request.h"
 #include "bgi/waitobj.h"
 #include "bgi/core.h"
+#include <stdio.h>
+#include <stdlib.h>
 
 /* make `t` the only thread the scheduler gives turns to ("80 5D"); NULL
  * lifts the restriction.  `on` is accepted for the caller's convenience
@@ -402,6 +404,49 @@ static int Vm_RunPass(OpenBGI_t* o, Thread_t* t)
  * the original the services go on with the message pump (in its own try
  * block), the idle wait and Vm_EndFrame's part; the first two are the
  * host's between two frames (OpenBGI_PumpEvents, OpenBGI_Frame_t.idleMs). */
+/* The BGI_SIDE_CHANNEL hot-load (development aid): when the variable names
+ * a path and that file appears at runtime, it is loaded as a child thread
+ * of the boot thread (the boot thread's code and data sizes, a 0x1000-entry
+ * stack) and renamed to "<path>.done" so it runs once per drop.  The
+ * payload is a compiled ._bp: it must open its own frame (push_fp / push N
+ * / add / set_fp) and restore it (push_fp / push N / sub / set_fp) before
+ * its ret, or the ret pops a garbage return address from the frame it
+ * never gave back. */
+static void SideChannel_Check(OpenBGI_t* o)
+{
+	static const char* path;
+	static char done[0x208];
+	FILE* fp;
+	long n;
+	uint8_t* image;
+	Thread_t* t;
+
+	if(!path)
+	{
+		path = getenv("BGI_SIDE_CHANNEL");
+		if(!path)
+			return;
+		snprintf(done, sizeof done, "%s.done", path);
+	}
+	fp = fopen(path, "rb");
+	if(!fp)
+		return;
+	fseek(fp, 0, SEEK_END);
+	n = ftell(fp);
+	fseek(fp, 0, SEEK_SET);
+	image = (uint8_t*)BGI_Alloc(n > 0 ? (size_t)n : 1);
+	if(fread(image, 1, (size_t)n, fp) == (size_t)n && n > 0)
+	{
+		t = Thread_SpawnChild(o, o->vm.rootThread, 0x1000, o->engine.profile->bootCode, o->engine.profile->bootData);
+		if(Thread_LoadModule(o, t, image, "sidechannel") == 0x80000000u)
+			fprintf(stderr, "[sidechannel] code area full\n");
+		else
+			fprintf(stderr, "[sidechannel] ran %ld bytes as thread %u\n", n, Thread_GetId(t));
+	}
+	BGI_Free(image);
+	fclose(fp);
+	rename(path, done);
+}
 static int Vm_FrameServices(OpenBGI_t* o)
 {
 	int presented;
@@ -419,6 +464,7 @@ static int Vm_FrameServices(OpenBGI_t* o)
 	CursorSprite_Update(o);
 	Knob_Update(o);
 	Input_Poll(o, 1, 1);
+	SideChannel_Check(o);
 	presented = PresentFrame(o);
 	Movie_Tick(o);         // the ffmpeg player's frame, when a movie plays that way
 	Dbg_OverlayPresent(o); // the debugger over the picture, when it has no window of its own
