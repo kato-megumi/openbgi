@@ -431,11 +431,41 @@ DispObj_t* Panel_MakeHitObject(OpenBGI_t* o, ButtonPanel_t* p, int x, int y, con
 	return &v->obj;
 }
 
+/* The press edges of the mouse buttons as input bits 0x1 (left), 0x2
+ * (right), 0x4 (middle), 0x10 (X1), 0x20 (X2): bit i is set when the
+ * button's press counter rose since this panel's last poll and the
+ * pointer hits one of the panel's mouse layers.  The counters are plain
+ * reads, so a click stays visible to the panel even when a wait object
+ * polled first and consumed the pending presses of Input_Poll - the
+ * vendor's manager works the same way: it samples the live key state
+ * every frame and derives the edges itself, while the waits' own reads
+ * stay destructive (its "80 12").  A click routed to a knob also bumps a
+ * counter (Input_CountPress) and would read as a press here when a
+ * panel layer is hit at the knob's place, which only the debug knobs
+ * can arrange. */
+static uint32_t Panel_PressEdges(OpenBGI_t* o, ButtonPanel_t* p)
+{
+	static const int vks[5] = {1, 2, 4, 5, 6};
+	uint32_t mask = 0;
+	int i, hit = MouseLayer_Hit(o, p->virt->vt->sortKey(o, p->virt));
+	if(p->modal || p->mouse)
+		hit |= MouseLayer_Hit(o, WIN_KEY(o, p));
+	for(i = 0; i < 5; i++)
+	{
+		uint32_t c = (uint32_t)GetKeyCounter(o, vks[i]);
+		if(hit && c > p->clickCnt[i])
+			mask |= 1u << i;
+		p->clickCnt[i] = c;
+	}
+	return mask;
+}
+
 /* The common tail of ButtonPanel_Start and SpritePanel_Start once the
  * buttons exist: re-set the window position (which places the new
  * children), claim the input layers (a modal panel pushes its own mouse and
  * key layers and takes the input focus, a `mouse` panel joins the mouse
- * layer stack with the window), flush the pending input, report the
+ * layer stack with the window), flush the pending input and prime the
+ * press counters (presses from before the start do not decide), report the
  * initial focus (event 0x10000002) and prime the hover state.  With
  * `selectedAtStart` (the current group has a selection) the pointer
  * position is recorded so that hover selection waits for a movement; else
@@ -456,6 +486,7 @@ void ButtonPanel_FinishStart(OpenBGI_t* o, ButtonPanel_t* p, int selectedAtStart
 		MouseLayer_PushSprite(o, &p->win->obj);
 	Input_Poll(o, WIN_KEY(o, p), WIN_KEY(o, p));
 	Input_Poll(o, 0, p->virt->vt->sortKey(o, p->virt));
+	Panel_PressEdges(o, p); // prime the press counters: presses from before the start do not decide
 	if(PANEL_VT(p)->setFocus(o, p, ButtonPanel_HitTestStore(o, p), 1))
 	{
 		if(p->focus != -1)
@@ -1008,12 +1039,13 @@ static void ButtonPanel_Animate(OpenBGI_t* o, ButtonPanel_t* p)
 }
 
 /* The `poll` hook, run once per pass by Panel_PollAll: deliver the queued
- * "80 AC" messages, gather this pass's input bits from the window's layers
- * (a modal panel reads its own key and mouse layers, a non-modal one only
- * the mouse layer of its virtual child and - with `mouse` - the window's,
- * and keeps only the mouse buttons, the wheel and the cancel key, mask
- * 0x2c3), then run ButtonPanel_Update, which ends the panel when it returns
- * 1.  Always returns 0: a panel never stops the polling. */
+ * "80 AC" messages, gather this pass's input bits (a modal panel reads its
+ * own key and mouse layers, a non-modal one with `mouse` the window's; the
+ * keyboard bits and the wheel keep Input_Poll's consumed pending presses,
+ * the mouse buttons come as Panel_PressEdges' press-counter edges and a
+ * non-modal panel keeps only the click, the right button and the cancel
+ * key, mask 0x2c3), then run ButtonPanel_Update, which ends the panel when
+ * it returns 1.  Always returns 0: a panel never stops the polling. */
 int ButtonPanel_Poll(OpenBGI_t* o, ObjProc_t* base)
 {
 	ButtonPanel_t* p = (ButtonPanel_t*)base;
@@ -1027,7 +1059,11 @@ int ButtonPanel_Poll(OpenBGI_t* o, ObjProc_t* base)
 			mask = Input_Poll(o, WIN_KEY(o, p), WIN_KEY(o, p));
 		else if(p->mouse)
 			mask = Input_Poll(o, 0, WIN_KEY(o, p));
-		mask |= Input_Poll(o, 0, p->virt->vt->sortKey(o, p->virt));
+		/* the mouse buttons decide through the press-counter edges, not
+		 * Input_Poll's consumed pending presses (see Panel_PressEdges): a
+		 * text-paced wait that polls its layer first must not erase a
+		 * toolbar click; the keyboard bits keep the destructive read */
+		mask = (mask & ~0x37u) | Panel_PressEdges(o, p);
 		p->input = p->modal ? mask : (mask & 0x2c3);
 	}
 	else

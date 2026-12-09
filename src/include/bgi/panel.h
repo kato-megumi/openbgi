@@ -313,6 +313,7 @@ struct ButtonPanel
 	int hover;                                   // flat index last reported with event 0x10000001
 	int inputEnabled;                            // message 0x10000003 of "80 AC"
 	uint32_t input;                              // this pass's input bits
+	uint32_t clickCnt[5];                       // press counters of the mouse buttons at this panel's last poll (the decide edges; see ButtonPanel_Poll)
 	PanelEvent_t evHead;                         // dummy head of the event queue; evHead.next is the first event
 };
 
