@@ -363,13 +363,13 @@ static void TestNobody(void)
 	if(!o)
 		return;
 	MainWin_ScreenSize(o, &w, &h);
-	CHECK(w == 1024 && h == 768);
+	CHECK(w == 1600 && h == 1200); // the ceiling of the default size table
 	MainWin_FrameMetrics(o, &fw, &fh);
 	CHECK(fw == 0 && fh == 0 && MainWin_FrameTop(o) == 0);
 	CHECK(MainWindow_Create(o));
 	CHECK(o->display.windowAlive && o->display.windowExists);
 	MainWin_GetRect(o, &x, &y, &w, &h);
-	CHECK(x == (1024 - 800) / 2 && y == (768 - 600) / 2 && w == 800 && h == 600); // centred on the desktop
+	CHECK(x == (1600 - 800) / 2 && y == (1200 - 600) / 2 && w == 800 && h == 600); // centred on the desktop
 	CHECK(!MainWin_Create(o, "again", 0, 0, 10, 10));                             // there is one already
 	MainWin_Move(o, 30, 40);
 	MainWin_GetRect(o, &x, &y, &w, &h);
@@ -500,7 +500,7 @@ static void TestHost(void)
 	if(o)
 	{
 		MainWin_ScreenSize(o, &w, &h);
-		CHECK(w == 1024 && h == 768);
+		CHECK(w == 1600 && h == 1200);
 		CHECK(MainWin_Create(o, "t", 11, 12, 800, 600));
 		MainWin_GetRect(o, &x, &y, &w, &h);
 		CHECK(x == 11 && y == 12 && w == 800 && h == 600);

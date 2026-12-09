@@ -116,8 +116,9 @@
  * are always the engine's, drawn in the pictures.  A picture is what a
  * window that shows each frame's picture (OpenBGI_Frame_t) would show.
  * The host has no window table: the engine's window is the one nobody
- * sees (openbgi.h, "The main window"), on a desktop of 1024 x 768, with
- * the focus while it is shown.  The files, the registry, the machine
+ * sees (openbgi.h, "The main window"), on a desktop as big as the largest
+ * size its size table offers, with the focus while it is shown.  The
+ * files, the registry, the machine
  * (its time stamp counter the host's clock), the shell and the movie
  * decoder are the OS layer's (host/os_common.h); there is no CD audio and
  * no movie player, so the movies are decoded (the movie library, on the

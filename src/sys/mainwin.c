@@ -687,6 +687,18 @@ void MainWin_ScreenSize(OpenBGI_t* o, int* w, int* h)
 	*h = NOBODY_SCREEN_H;
 	if(t && t->screenSize)
 		t->screenSize(o->host.user, w, h);
+	else
+	{ // the window nobody sees: a desktop as big as the largest size the
+		// table offers, so the size a game's settings hold always fits it
+		int i;
+		for(i = 0; i < DISPLAY_SIZES; i++)
+		{
+			if(o->display.screenWidths[i] > *w)
+				*w = o->display.screenWidths[i];
+			if(o->display.screenHeights[i] > *h)
+				*h = o->display.screenHeights[i];
+		}
+	}
 	if(s != 1.0)
 	{ // the desktop as the scripts count
 		*w = Round(*w / s);
