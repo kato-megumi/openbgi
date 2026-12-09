@@ -190,6 +190,16 @@ void Present_Freshen(OpenBGI_t* o);            // the back buffer painted now wh
  * (0: the half-millisecond idle wait) */
 void Display_SetIdleSleep(OpenBGI_t* o, int ms);
 int Display_IdleMs(OpenBGI_t* o, int presented); // the host's wait after a frame: 0 the idle wait, else ms (presented: PresentFrame's result)
+/* the frame-time diagnostics of "80 03" (1.636 on) / "80 09" (1.553 on):
+ * PresentFrame notes, once per pass, the milliseconds since the previous
+ * pass in a 600-entry ring (newest first) and stamps every present's
+ * tick.  FrameTick is the per-pass note, LastPresentMs the stamp (0
+ * before the first present), FrameTickCopy copies the last `count` (1 ..
+ * 600) ring entries, newest first and wrapping at the ring's end, into
+ * dst (1 when it did, 0 and nothing written for any other count). */
+void Display_FrameTick(OpenBGI_t* o);
+uint32_t Display_LastPresentMs(OpenBGI_t* o);
+int Display_FrameTickCopy(OpenBGI_t* o, uint32_t* dst, uint32_t count);
 // the render-time profiler of 1.535 on ("80 06" / "80 07")
 void Profile_Enable(OpenBGI_t* o, int on);
 int32_t Profile_Query(OpenBGI_t* o, int mode);         // 0 passes, 1 mean ms, 2 budget ratio %, 3 squared slow-pass ratio %

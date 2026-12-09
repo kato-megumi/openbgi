@@ -280,12 +280,63 @@ void Present_Freshen(OpenBGI_t* o)
 		o->present.drawStale = 0;
 }
 
+/* ---- the frame-time diagnostics ("80 03" / "80 09") -------------------
+ *
+ * The vendor's render loop stores, once per frame, the milliseconds since
+ * the previous frame in a 600-entry ring (newest first) and the tick of
+ * every Present.  PresentFrame here is the routine the scheduler calls
+ * once per pass, so it ticks the ring, and a pass that presented a frame
+ * stamps the tick ("80 03" copies the ring out, "80 09" reads the
+ * stamp, 0 before the first present). */
+
+#define BGI_FRAMETIME_RING 600
+
+static uint32_t s_frameTimeRing[BGI_FRAMETIME_RING]; // ms per pass, newest at s_frameTimeIdx
+static uint32_t s_frameTimeIdx;                      // the ring slot of the newest entry
+static uint32_t s_lastPassMs;                        // the tick of the previous pass
+static int s_lastPassSeen;                           // 0 until the first pass ticked the ring
+static uint32_t s_lastPresentMs;                     // the tick of the last present
+
+// once per pass: the ms since the previous pass into the ring, newest first
+void Display_FrameTick(OpenBGI_t* o)
+{
+	uint32_t now = GetTicks(o);
+	s_frameTimeIdx = (s_frameTimeIdx + BGI_FRAMETIME_RING - 1) % BGI_FRAMETIME_RING;
+	s_frameTimeRing[s_frameTimeIdx] = s_lastPassSeen ? now - s_lastPassMs : 0;
+	s_lastPassSeen = 1;
+	s_lastPassMs = now;
+}
+
+// the tick of the last present ("80 09"), 0 before the first
+uint32_t Display_LastPresentMs(OpenBGI_t* o)
+{
+	BGI_UNUSED(o);
+	return s_lastPresentMs;
+}
+
+/* the last `count` ring entries (1 .. 600), newest first, wrapping at the
+ * ring's end, into dst; 0 and nothing written for any other count */
+int Display_FrameTickCopy(OpenBGI_t* o, uint32_t* dst, uint32_t count)
+{
+	uint32_t avail, k;
+	BGI_UNUSED(o);
+	if(count == 0 || count > BGI_FRAMETIME_RING)
+		return 0;
+	avail = BGI_FRAMETIME_RING - s_frameTimeIdx;
+	k = count < avail ? count : avail;
+	memcpy(dst, &s_frameTimeRing[s_frameTimeIdx], k * sizeof(uint32_t));
+	if(k < count)
+		memcpy(dst + k, s_frameTimeRing, (count - k) * sizeof(uint32_t));
+	return 1;
+}
+
 /* Once per pass: present when requested, allowed, enabled ("90 01") and
  * the frame interval has elapsed, keeping the next time on the interval
  * grid.  -1 when nothing was presented, 0 otherwise. */
 int PresentFrame(OpenBGI_t* o)
 {
 	uint32_t now;
+	Display_FrameTick(o);
 	if(!o->present.presentPending || !o->display.displayEnabled || !o->present.presentAllowed)
 		return -1;
 	now = GetTicks(o);
@@ -303,6 +354,7 @@ int PresentFrame(OpenBGI_t* o)
 	o->present.frameCount++;
 	o->present.presentPending = 0;
 	o->present.nextPresentTime += ((now - o->present.nextPresentTime) / o->present.frameInterval + 1) * o->present.frameInterval;
+	s_lastPresentMs = now;
 	return 0;
 }
 

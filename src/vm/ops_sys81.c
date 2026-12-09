@@ -31,7 +31,9 @@
 #include "bgi/sysobj/database.h"
 #include "bgi/sjis.h"
 #include "bgi/host.h"
+#include "bgi/fs.h"
 #include "bgi/core.h"
+#include <math.h>
 
 // whether the auto-repeat of virtual key vk counts as presses; pushes the previous setting
 static int Opcode_Sys81_KeyRepeatNew(OpenBGI_t* o, Thread_t* t) // 81 10: vk, on → old
@@ -497,7 +499,7 @@ static int Opcode_Sys81_ReloadArchive(OpenBGI_t* o, Thread_t* t) // 81 3C (1.573
  * Parts that do not fit, or an ip at or past the end of the new thread's
  * part of the code area, are script errors (the latter with the thread
  * already started, as in the original). */
-static int Opcode_Sys81_SpawnBorrower(OpenBGI_t* o, Thread_t* t) // 81 44 (1.599 on): stackEntries, codeSize, dataSize, ip → id
+static Thread_t* SpawnBorrowerChild(OpenBGI_t* o, Thread_t* t)
 {
 	uint32_t ip = Thread_Pop(t);
 	uint32_t dataSize = Thread_Pop(t);
@@ -522,7 +524,19 @@ static int Opcode_Sys81_SpawnBorrower(OpenBGI_t* o, Thread_t* t) // 81 44 (1.599
 		sprintf(msg, MSG_CHILD_IP_OUT_OF_RANGE, (unsigned)ip);
 		ScriptError(o, msg, t);
 	}
-	Thread_Push(t, Thread_GetId(c));
+	return c;
+}
+
+static int Opcode_Sys81_SpawnBorrower(OpenBGI_t* o, Thread_t* t) // 81 44 (1.599 on): stackEntries, codeSize, dataSize, ip → id
+{
+	Thread_Push(t, Thread_GetId(SpawnBorrowerChild(o, t)));
+	return 0;
+}
+
+// 81 48: the same start without the id
+static int Opcode_Sys81_SpawnBorrowerQuiet(OpenBGI_t* o, Thread_t* t) // 81 48 (1.653 on): stackEntries, codeSize, dataSize, ip →
+{
+	(void)SpawnBorrowerChild(o, t);
 	return 0;
 }
 
@@ -769,6 +783,896 @@ static int Opcode_Sys81_FileSeek(OpenBGI_t* o, Thread_t* t) // 81 2B (1.573 on):
 	return 0;
 }
 
+/* ---- the 30 instructions below were re-ported from the flat engine line ---- */
+
+// 81 07: a 5 x 2 dword table whose at-rest image in the original is all 0xFFFFFFFF
+static const int32_t s_systemSlots[5][2] = {{-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}};
+
+static int Opcode_Sys81_ReadSystemSlot(OpenBGI_t* o, Thread_t* t) // 81 07 (1.616 on): out, slot → ok
+{
+	uint32_t slot = Thread_Pop(t);
+	int32_t* out = (int32_t*)PopPtr(o, t);
+	if(slot < 5 && out)
+	{
+		out[0] = s_systemSlots[slot][0];
+		out[1] = s_systemSlots[slot][1];
+		Thread_Push(t, 1);
+	}
+	else
+		Thread_Push(t, 0);
+	return 0;
+}
+
+static int Opcode_Sys81_UserName(OpenBGI_t* o, Thread_t* t) // 81 08 (1.573 on): buf →
+{
+	char* buf = (char*)PopPtr(o, t);
+	if(buf)
+		Host_UserName(o, buf, 0x101);
+	return 0;
+}
+
+static int Opcode_Sys81_ComputerName(OpenBGI_t* o, Thread_t* t) // 81 09 (1.573 on): buf →
+{
+	char* buf = (char*)PopPtr(o, t);
+	if(buf)
+		Host_ComputerName(o, buf, 0x10);
+	return 0;
+}
+
+/* the game-pad entry set of the original (FUN_0046ADD0) has no counterpart here: the
+ * operands are taken and the failure answer 0 pushed, the buffer untouched */
+static int Opcode_Sys81_PadEntrySet(OpenBGI_t* o, Thread_t* t) // 81 1D (1.547 on): ptr, kind → ok
+{
+	(void)Thread_Pop(t);
+	(void)PopPtr(o, t);
+	Thread_Push(t, 0);
+	return 0;
+}
+
+static int Opcode_Sys81_TextEncodingOf(OpenBGI_t* o, Thread_t* t) // 81 27 (1.653 on): str → TEXT_SJIS / TEXT_UTF8 / TEXT_RAW
+{
+	const char* s = (const char*)PopPtr(o, t);
+	Thread_Push(t, s ? TextSniff(s) : 0);
+	return 0;
+}
+
+// FILETIME <-> SYSTEMTIME (eight uint16: year, month, day of week, day, hour, minute, second, ms), UTC
+static void FileTimeToSystemTime_(uint32_t lo, uint32_t hi, uint16_t st[8])
+{
+	uint64_t ft = ((uint64_t)hi << 32) | lo;
+	uint64_t ms = ft / 10000, secs = ms / 1000;
+	uint64_t days = secs / 86400;
+	uint32_t rem = (uint32_t)(secs % 86400);
+	int64_t z = (int64_t)days - 134774 + 719468; // days since 0000-03-01
+	int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+	int64_t doe = z - era * 146097;
+	int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+	int64_t y = yoe + era * 400;
+	int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	int64_t mp = (5 * doy + 2) / 153;
+	int64_t d = doy - (153 * mp + 2) / 5 + 1;
+	int64_t m = mp < 10 ? mp + 3 : mp - 9;
+	if(m <= 2)
+		y++;
+	st[0] = (uint16_t)y;
+	st[1] = (uint16_t)m;
+	st[2] = (uint16_t)((days + 1) % 7); // 1601-01-01 was a Monday
+	st[3] = (uint16_t)d;
+	st[4] = (uint16_t)(rem / 3600);
+	st[5] = (uint16_t)(rem % 3600 / 60);
+	st[6] = (uint16_t)(rem % 60);
+	st[7] = (uint16_t)(ms % 1000);
+}
+
+// 0 when the fields are not a time SystemTimeToFileTime accepts
+static int SystemTimeToFileTime_(const uint16_t st[8], uint32_t* lo, uint32_t* hi)
+{
+	static const int dim[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+	int64_t y = st[0], m = st[1], d = st[3];
+	int leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+	int64_t era, yoe, doy, doe, days;
+	uint64_t ft;
+	if(y < 1601 || y > 30827 || m < 1 || m > 12 || d < 1 || d > dim[m - 1] + (m == 2 && leap) || st[4] > 23 ||
+		st[5] > 59 || st[6] > 59 || st[7] > 999)
+		return 0;
+	if(m <= 2)
+		y--;
+	era = (y >= 0 ? y : y - 399) / 400;
+	yoe = y - era * 400;
+	doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+	doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+	days = era * 146097 + doe - 719468 + 134774; // since 1601-01-01
+	ft = ((((uint64_t)days * 86400 + st[4] * 3600u + st[5] * 60u + st[6]) * 1000) + st[7]) * 10000;
+	*lo = (uint32_t)ft;
+	*hi = (uint32_t)(ft >> 32);
+	return 1;
+}
+
+/* the times of a file as SYSTEMTIMEs.  The host knows the last-write time only, so the
+ * creation and access SYSTEMTIMEs get it too (the original reads GetFileTime's three) */
+static int Opcode_Sys81_FileGetTimes(OpenBGI_t* o, Thread_t* t) // 81 2C (1.573 on): creation, access, write, name → ok
+{
+	const char* name = (const char*)PopPtr(o, t);
+	uint16_t* write = (uint16_t*)PopPtr(o, t);
+	uint16_t* access = (uint16_t*)PopPtr(o, t);
+	uint16_t* creation = (uint16_t*)PopPtr(o, t);
+	uint32_t lo = 0, hi = 0;
+	int ok = 0;
+	FsFile_t* f = name ? Fs_FileOpenRead(o, name) : NULL;
+	if(f)
+	{
+		ok = Fs_FileGetTime(f, &lo, &hi) != 0;
+		Fs_FileClose(f);
+	}
+	if(ok)
+	{
+		if(creation)
+			FileTimeToSystemTime_(lo, hi, creation);
+		if(access)
+			FileTimeToSystemTime_(lo, hi, access);
+		if(write)
+			FileTimeToSystemTime_(lo, hi, write);
+	}
+	Thread_Push(t, (uint32_t)ok);
+	return 0;
+}
+
+/* the original opens the file for writing (created when missing) and SetFileTimes the
+ * three; the host sets the last-write time only, so only `write` is applied */
+static int Opcode_Sys81_FileSetTimes(OpenBGI_t* o, Thread_t* t) // 81 2D (1.573 on): name, creation, access, write → ok
+{
+	const uint16_t* write = (const uint16_t*)PopPtr(o, t);
+	const uint16_t* access = (const uint16_t*)PopPtr(o, t);
+	const uint16_t* creation = (const uint16_t*)PopPtr(o, t);
+	const char* name = (const char*)PopPtr(o, t);
+	uint32_t lo, hi;
+	int ok = 0;
+	(void)access;
+	(void)creation;
+	if(name && write && SystemTimeToFileTime_(write, &lo, &hi))
+	{
+		FsFile_t* f = Fs_FileOpenWrite(o, name);
+		if(!f)
+			f = Fs_FileCreate(o, name);
+		if(f)
+		{
+			ok = Fs_FileSetTime(f, lo, hi) != 0;
+			Fs_FileClose(f);
+		}
+	}
+	Thread_Push(t, (uint32_t)ok);
+	return 0;
+}
+
+/* a local file read (FUN_004728D0): 8 when the path is not "x:..." with x a letter, 1 when
+ * it does not open, 0 on success (n = min(size, file size) bytes into dst, n into sizeOut).
+ * Not done: the original's sector-size query of the drive (GetDiskFreeSpace, its failure
+ * answers -1) */
+static int Opcode_Sys81_ReadLocalFile(OpenBGI_t* o, Thread_t* t) // 81 32 (1.573 on): dst, sizeOut, path, size → status
+{
+	uint32_t size = Thread_Pop(t);
+	const char* path = (const char*)PopPtr(o, t);
+	uint32_t* sizeOut = (uint32_t*)PopPtr(o, t);
+	uint8_t* dst = (uint8_t*)PopPtr(o, t);
+	uint32_t rc = 8;
+	if(path && path[0] && path[1] == ':' && ((path[0] | 0x20) >= 'a' && (path[0] | 0x20) <= 'z'))
+	{
+		FsFile_t* f = Fs_FileOpenRead(o, path);
+		if(!f)
+			rc = 1;
+		else
+		{
+			uint32_t fsz = Fs_FileSize(f);
+			uint32_t n = size && size < fsz ? size : fsz;
+			uint8_t* buf = (uint8_t*)BGI_Alloc(n);
+			n = Fs_FileRead(f, buf, n);
+			if(sizeOut)
+				*sizeOut = n;
+			if(dst)
+				memcpy(dst, buf, n);
+			BGI_Free(buf);
+			Fs_FileClose(f);
+			rc = 0;
+		}
+	}
+	Thread_Push(t, rc);
+	return 0;
+}
+
+/* the 26 drive types, A to Z, as the script's own codes (FUN_0046F500: removable 2, fixed 1,
+ * remote 3, CD-ROM 4, RAM disk 5, anything else 0) from a fresh scan; the count of
+ * entries that are not 0 is pushed */
+static int Opcode_Sys81_DriveTypes(OpenBGI_t* o, Thread_t* t) // 81 36 (1.616 on): out → n
+{
+	uint32_t* out = (uint32_t*)PopPtr(o, t);
+	uint32_t n = 0;
+	int i;
+	Drives_Scan(o);
+	for(i = 0; i < 26; i++)
+	{
+		uint32_t v;
+		switch(Drive_TypeOf(o, (char)('a' + i)))
+		{
+			case OPENBGI_DRIVE_REMOVABLE: v = 2; break;
+			case OPENBGI_DRIVE_FIXED: v = 1; break;
+			case OPENBGI_DRIVE_REMOTE: v = 3; break;
+			case OPENBGI_DRIVE_CDROM: v = 4; break;
+			case OPENBGI_DRIVE_RAMDISK: v = 5; break;
+			default: v = 0; break;
+		}
+		if(v)
+			n++;
+		if(out)
+			out[i] = v;
+	}
+	Thread_Push(t, n);
+	return 0;
+}
+
+/* free space of a drive in MB (GetDiskFreeSpaceEx): the host has no such service, so the
+ * original's failure answer 0 is pushed and out stays untouched */
+static int Opcode_Sys81_DiskFreeMB(OpenBGI_t* o, Thread_t* t) // 81 37 (1.616 on): out, path → ok
+{
+	(void)PopPtr(o, t);
+	(void)PopPtr(o, t);
+	Thread_Push(t, 0);
+	return 0;
+}
+
+/* the entry names of an archive, each followed by a NUL.  out NULL: *countOut gets the bytes
+ * they take, else out gets them and *countOut their number.  Always pushes 1.  A list
+ * archive (not a plain index) lists nothing */
+static int Opcode_Sys81_ListArchive(OpenBGI_t* o, Thread_t* t) // 81 39 (1.588 on): out, countOut, path → 1
+{
+	const char* name = (const char*)PopPtr(o, t);
+	uint32_t* countOut = (uint32_t*)PopPtr(o, t);
+	char* out = (char*)PopPtr(o, t);
+	char path[0x400];
+	FileSet_t* s;
+	if(name && countOut)
+	{
+		if(name[0] == '\\' || (name[0] && name[1] == ':'))
+			snprintf(path, sizeof path, "%s", name);
+		else
+			PathJoin(path, o->files.baseDir, name);
+		(void)ArcMgr_SizeOf(o, o->files.arcMgr, path, ""); // reads the index when it is not loaded yet
+		for(s = o->files.arcMgr; s; s = s->next)
+			if(s->loaded && s->vt->matches(o, s, path))
+				break;
+		if(s && s->entries)
+		{
+			uint32_t bytes = 0;
+			char* w = out;
+			int i;
+			for(i = 0; i < s->count; i++)
+			{
+				size_t n = strlen(s->entries[i].name) + 1;
+				if(w)
+				{
+					memcpy(w, s->entries[i].name, n);
+					w += n;
+				}
+				bytes += (uint32_t)n;
+			}
+			*countOut = out ? (uint32_t)s->count : bytes;
+		}
+	}
+	Thread_Push(t, 1);
+	return 0;
+}
+
+/* the volume label of a drive (GetVolumeInformation): no host service, so the original's
+ * failure answer 0 is pushed and buf stays untouched */
+static int Opcode_Sys81_VolumeLabel(OpenBGI_t* o, Thread_t* t) // 81 3D (1.573 on): buf, drive → ok
+{
+	(void)PopPtr(o, t);
+	(void)PopPtr(o, t);
+	Thread_Push(t, 0);
+	return 0;
+}
+
+/* 1 when the path opens; the power state (GetDevicePowerState) cannot be read here, so
+ * outBool is left alone, which is that call failing in the original (it still answers 1) */
+static int Opcode_Sys81_DevicePowerState(OpenBGI_t* o, Thread_t* t) // 81 3E (1.573 on): outBool, path → ok
+{
+	const char* path = (const char*)PopPtr(o, t);
+	FsFile_t* f;
+	(void)PopPtr(o, t);
+	f = path ? Fs_FileOpenRead(o, path) : NULL;
+	Fs_FileClose(f);
+	Thread_Push(t, f ? 1 : 0);
+	return 0;
+}
+
+// 81 61: the "81 63" setting
+static int Opcode_Sys81_GetFullscreenFit(OpenBGI_t* o, Thread_t* t) // 81 61 (1.547 on): → fit
+{
+	Thread_Push(t, (uint32_t)o->display.fullscreenFit);
+	return 0;
+}
+
+/* the longest common subsequence (FUN_004A0A60: the original's step-count DP gives
+ * len1 + len2 - steps = LCS) of two UTF-16 strings; -1 for a NULL string, 0 for an empty a */
+static int Opcode_Sys81_StringSimilarity(OpenBGI_t* o, Thread_t* t) // 81 B0 (1.573 on): a, b → lcs
+{
+	const uint16_t* b = (const uint16_t*)PopPtr(o, t);
+	const uint16_t* a = (const uint16_t*)PopPtr(o, t);
+	int32_t result = -1;
+	if(a && b)
+	{
+		uint32_t la = 0, lb = 0, i, j;
+		while(a[la])
+			la++;
+		while(b[lb])
+			lb++;
+		result = 0;
+		if(la)
+		{
+			uint32_t* row = (uint32_t*)BGI_Calloc((size_t)(la + 1) * sizeof(uint32_t));
+			for(j = 0; j < lb; j++)
+			{
+				uint32_t diag = 0;
+				for(i = 1; i <= la; i++)
+				{
+					uint32_t up = row[i], v = row[i - 1] > up ? row[i - 1] : up;
+					if(a[i - 1] == b[j] && diag + 1 > v)
+						v = diag + 1;
+					diag = up;
+					row[i] = v;
+				}
+			}
+			result = (int32_t)row[la];
+			BGI_Free(row);
+		}
+	}
+	Thread_Push(t, (uint32_t)result);
+	return 0;
+}
+
+// the text as UTF-16 units (the low 16 bits of each code), a NUL unit after; the unit count, -1 for no text
+static int Opcode_Sys81_ToUtf16(OpenBGI_t* o, Thread_t* t) // 81 B7 (1.573 on): out, str → n
+{
+	const char* s = (const char*)PopPtr(o, t);
+	uint16_t* out = (uint16_t*)PopPtr(o, t);
+	uint32_t n = 0;
+	if(!s)
+	{
+		Thread_Push(t, (uint32_t)-1);
+		return 0;
+	}
+	{
+		uint32_t mode = TextSniff(s);
+		while(*s)
+		{
+			uint32_t code = 0;
+			int len = TextGetCharMode(&code, NULL, s, mode);
+			if(len < 1)
+				len = 1;
+			if(out)
+				out[n] = (uint16_t)code;
+			n++;
+			s += len;
+		}
+		if(out)
+			out[n] = 0;
+	}
+	Thread_Push(t, n);
+	return 0;
+}
+
+// does the element at p match (FUN_004A16D0)?  opFlags: op in the low 16 bits, bit 16 = a zero never matches
+static int MemElementMatches(const uint8_t* p, uint32_t elem, uint32_t sizeMode, uint32_t threshold, uint32_t opFlags)
+{
+	uint32_t v = 0, op = opFlags & 0xffff;
+	memcpy(&v, p, elem);
+	if((opFlags & 0x10000) && v == 0)
+		return 0;
+	switch(op)
+	{
+		case 0:
+		case 1:
+		{
+			int eq = memcmp(&threshold, &v, elem) == 0;
+			return op == 0 ? eq : !eq;
+		}
+		case 2: return (threshold & v) == 0;
+		case 3: return (threshold & v) != 0;
+		case 4:
+		case 5:
+		case 6:
+		case 7:
+			if(sizeMode > 3)
+			{
+				int32_t sv = elem == 1 ? (int32_t)(int8_t)v : elem == 2 ? (int32_t)(int16_t)v : (int32_t)v;
+				int32_t st = (int32_t)threshold;
+				return op == 4 ? sv < st : op == 5 ? sv <= st : op == 6 ? sv > st : sv >= st;
+			}
+			return op == 4 ? v < threshold : op == 5 ? v <= threshold : op == 6 ? v > threshold : v >= threshold;
+		default: return 0;
+	}
+}
+
+// the first matching element's index of count elements at start, stride apart; -1 for none or bad sizes
+static int Opcode_Sys81_MemFind(OpenBGI_t* o, Thread_t* t) // 81 B8 (1.636 on): start, count, stride, threshold, sizeMode, opFlags → index
+{
+	uint32_t opFlags = Thread_Pop(t);
+	uint32_t sizeMode = Thread_Pop(t);
+	uint32_t threshold = Thread_Pop(t);
+	uint32_t stride = Thread_Pop(t);
+	uint32_t count = Thread_Pop(t);
+	const uint8_t* start = (const uint8_t*)PopPtr(o, t);
+	uint32_t elem = 1u << (sizeMode & 3), i;
+	uint32_t result = 0xffffffffu;
+	if(start && elem <= stride && elem <= 4)
+		for(i = 0; i < count; i++)
+			if(MemElementMatches(start + (size_t)i * stride, elem, sizeMode, threshold, opFlags))
+			{
+				result = i;
+				break;
+			}
+	Thread_Push(t, result);
+	return 0;
+}
+
+// the indices of all matching elements into out (dwords); their number, 0 for bad sizes
+static int Opcode_Sys81_MemFindAll(OpenBGI_t* o, Thread_t* t) // 81 B9 (1.640 on): out, start, count, stride, threshold, sizeMode, opFlags → n
+{
+	uint32_t opFlags = Thread_Pop(t);
+	uint32_t sizeMode = Thread_Pop(t);
+	uint32_t threshold = Thread_Pop(t);
+	uint32_t stride = Thread_Pop(t);
+	uint32_t count = Thread_Pop(t);
+	const uint8_t* start = (const uint8_t*)PopPtr(o, t);
+	uint32_t* out = (uint32_t*)PopPtr(o, t);
+	uint32_t elem = 1u << (sizeMode & 3), i, n = 0;
+	if(start && out && elem <= stride && elem <= 4)
+		for(i = 0; i < count; i++)
+			if(MemElementMatches(start + (size_t)i * stride, elem, sizeMode, threshold, opFlags))
+				out[n++] = i;
+	Thread_Push(t, n);
+	return 0;
+}
+
+/* ---- 81 D0 .. D5: pools of byte blocks ---- */
+typedef struct Sys1Slot
+{
+	uint8_t* data;
+	uint32_t size;
+} Sys1Slot_t;
+typedef struct Sys1Pool
+{
+	uint32_t id, capacity;
+	Sys1Slot_t* slots;
+	struct Sys1Pool* next;
+} Sys1Pool_t;
+static Sys1Pool_t* s_pools;
+static uint32_t s_poolCounter;
+
+static Sys1Pool_t* Sys1Pool_Find(uint32_t id)
+{
+	Sys1Pool_t* p = s_pools;
+	while(p && p->id != id)
+		p = p->next;
+	return p;
+}
+
+static void Sys1Pool_Grow(Sys1Pool_t* p, uint32_t minCap)
+{
+	uint32_t cap = p->capacity ? p->capacity : 1;
+	Sys1Slot_t* s;
+	while(cap < minCap)
+		cap *= 2;
+	s = (Sys1Slot_t*)BGI_Calloc((size_t)cap * sizeof(Sys1Slot_t));
+	if(p->slots)
+		memcpy(s, p->slots, (size_t)p->capacity * sizeof(Sys1Slot_t));
+	BGI_Free(p->slots);
+	p->slots = s;
+	p->capacity = cap;
+}
+
+static int Opcode_Sys81_PoolCreate(OpenBGI_t* o, Thread_t* t) // 81 D0 (1.636 on): out, capacity → status (0, 0x80000001 for a capacity below 2)
+{
+	uint32_t kind = Thread_Pop(t);
+	uint32_t* out = (uint32_t*)PopPtr(o, t);
+	if(kind < 2)
+	{
+		Thread_Push(t, 0x80000001u);
+		return 0;
+	}
+	{
+		Sys1Pool_t* p = (Sys1Pool_t*)BGI_Calloc(sizeof *p);
+		p->id = ++s_poolCounter;
+		p->capacity = kind;
+		p->slots = (Sys1Slot_t*)BGI_Calloc((size_t)kind * sizeof(Sys1Slot_t));
+		p->next = s_pools;
+		s_pools = p;
+		if(out)
+			*out = p->id;
+	}
+	Thread_Push(t, 0);
+	return 0;
+}
+
+static int Opcode_Sys81_PoolDestroy(OpenBGI_t* o, Thread_t* t) // 81 D1 (1.636 on): id → status (0, 0x80000002 unknown)
+{
+	uint32_t id = Thread_Pop(t);
+	Sys1Pool_t **link = &s_pools, *p;
+	BGI_UNUSED(o);
+	while(*link && (*link)->id != id)
+		link = &(*link)->next;
+	p = *link;
+	if(!p)
+	{
+		Thread_Push(t, 0x80000002u);
+		return 0;
+	}
+	*link = p->next;
+	{
+		uint32_t i;
+		for(i = 0; i < p->capacity; i++)
+			BGI_Free(p->slots[i].data);
+	}
+	BGI_Free(p->slots);
+	BGI_Free(p);
+	Thread_Push(t, 0);
+	return 0;
+}
+
+/* store a copy of size bytes: with outIndex the first free slot (the capacity doubles when
+ * none is), else the given index (replacing its block).  0x80000002 unknown pool, 0x80000003
+ * any other failure (size 0) */
+static int Opcode_Sys81_PoolStore(OpenBGI_t* o, Thread_t* t) // 81 D2 (1.636 on): outIndex, id, index, data, size → status
+{
+	uint32_t size = Thread_Pop(t);
+	const uint8_t* data = (const uint8_t*)PopPtr(o, t);
+	uint32_t index = Thread_Pop(t);
+	uint32_t id = Thread_Pop(t);
+	uint32_t* outIndex = (uint32_t*)PopPtr(o, t);
+	Sys1Pool_t* p = Sys1Pool_Find(id);
+	uint32_t slot;
+	if(!p)
+	{
+		Thread_Push(t, 0x80000002u);
+		return 0;
+	}
+	if(!size || !data)
+	{
+		Thread_Push(t, 0x80000003u);
+		return 0;
+	}
+	if(outIndex)
+	{
+		for(slot = 0; slot < p->capacity && p->slots[slot].data; slot++)
+			;
+		if(slot >= p->capacity)
+			Sys1Pool_Grow(p, p->capacity + 1);
+	}
+	else
+	{
+		slot = index;
+		if(slot >= p->capacity)
+			Sys1Pool_Grow(p, slot + 1);
+	}
+	BGI_Free(p->slots[slot].data);
+	p->slots[slot].data = (uint8_t*)BGI_Alloc(size);
+	memcpy(p->slots[slot].data, data, size);
+	p->slots[slot].size = size;
+	if(outIndex)
+		*outIndex = slot;
+	Thread_Push(t, 0);
+	return 0;
+}
+
+static int Opcode_Sys81_PoolFree(OpenBGI_t* o, Thread_t* t) // 81 D3 (1.636 on): id, index → status (0x80000002 pool, 0x80000004 slot)
+{
+	uint32_t index = Thread_Pop(t);
+	uint32_t id = Thread_Pop(t);
+	Sys1Pool_t* p = Sys1Pool_Find(id);
+	BGI_UNUSED(o);
+	if(!p)
+		Thread_Push(t, 0x80000002u);
+	else if(index >= p->capacity || !p->slots[index].data)
+		Thread_Push(t, 0x80000004u);
+	else
+	{
+		BGI_Free(p->slots[index].data);
+		p->slots[index].data = NULL;
+		p->slots[index].size = 0;
+		Thread_Push(t, 0);
+	}
+	return 0;
+}
+
+static int Opcode_Sys81_PoolGet(OpenBGI_t* o, Thread_t* t) // 81 D4 (1.636 on): outBuf, outSize, id, index → status
+{
+	uint32_t index = Thread_Pop(t);
+	uint32_t id = Thread_Pop(t);
+	uint32_t* outSize = (uint32_t*)PopPtr(o, t);
+	uint8_t* outBuf = (uint8_t*)PopPtr(o, t);
+	Sys1Pool_t* p = Sys1Pool_Find(id);
+	if(!p)
+		Thread_Push(t, 0x80000002u);
+	else if(index >= p->capacity || !p->slots[index].data)
+		Thread_Push(t, 0x80000004u);
+	else
+	{
+		if(outBuf)
+			memcpy(outBuf, p->slots[index].data, p->slots[index].size);
+		if(outSize)
+			*outSize = p->slots[index].size;
+		Thread_Push(t, 0);
+	}
+	return 0;
+}
+
+// the occupied slots as {index, size} dword pairs into outArr, their number into outCount
+static int Opcode_Sys81_PoolList(OpenBGI_t* o, Thread_t* t) // 81 D5 (1.636 on): outArr, outCount, id → status
+{
+	uint32_t id = Thread_Pop(t);
+	uint32_t* outCount = (uint32_t*)PopPtr(o, t);
+	uint32_t* outArr = (uint32_t*)PopPtr(o, t);
+	Sys1Pool_t* p = Sys1Pool_Find(id);
+	uint32_t i, n = 0;
+	if(!p)
+	{
+		Thread_Push(t, 0x80000002u);
+		return 0;
+	}
+	for(i = 0; i < p->capacity; i++)
+		if(p->slots[i].data)
+		{
+			if(outArr)
+			{
+				outArr[n * 2] = i;
+				outArr[n * 2 + 1] = p->slots[i].size;
+			}
+			n++;
+		}
+	if(outCount)
+		*outCount = n;
+	Thread_Push(t, 0);
+	return 0;
+}
+
+/* the elevated launcher of the original (CreateProcess / token launch) has no counterpart:
+ * its seven operands are taken and 0 pushed, nothing started */
+static int Opcode_Sys81_RunElevated(OpenBGI_t* o, Thread_t* t) // 81 E0 (1.573 on): outExit, prefix, cmd, workdir, show, retryMsg, hideUi → 0
+{
+	(void)Thread_Pop(t);
+	(void)PopPtr(o, t);
+	(void)Thread_Pop(t);
+	(void)PopPtr(o, t);
+	(void)PopPtr(o, t);
+	(void)PopPtr(o, t);
+	(void)PopPtr(o, t);
+	Thread_Push(t, 0);
+	return 0;
+}
+
+// 81 F2: the process launcher with thirteen operands; nothing is started, -1 pushed
+static int Opcode_Sys81_RunProcess(OpenBGI_t* o, Thread_t* t) // 81 F2 (1.529 on): 13 operands → -1
+{
+	int i;
+	for(i = 0; i < 13; i++)
+	{
+		if(i == 5 || i == 9)
+			(void)Thread_Pop(t);
+		else
+			(void)PopPtr(o, t);
+	}
+	Thread_Push(t, 0xffffffffu);
+	return 0;
+}
+
+// MD5 (FUN_004ACEC0): the 16-byte digest of size bytes at src into dst
+static void Md5Block(uint32_t st[4], const uint8_t* p)
+{
+	static const uint8_t sh[64] = {7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9,
+		14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15,
+		21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
+	uint32_t w[16], a = st[0], b = st[1], c = st[2], d = st[3], i;
+	for(i = 0; i < 16; i++)
+		w[i] = p[i * 4] | p[i * 4 + 1] << 8 | p[i * 4 + 2] << 16 | (uint32_t)p[i * 4 + 3] << 24;
+	for(i = 0; i < 64; i++)
+	{
+		uint32_t f, g, k = (uint32_t)(fabs(sin((double)(i + 1))) * 4294967296.0), tmp;
+		if(i < 16)
+			f = (b & c) | (~b & d), g = i;
+		else if(i < 32)
+			f = (d & b) | (~d & c), g = (5 * i + 1) & 15;
+		else if(i < 48)
+			f = b ^ c ^ d, g = (3 * i + 5) & 15;
+		else
+			f = c ^ (b | ~d), g = (7 * i) & 15;
+		tmp = d;
+		d = c;
+		c = b;
+		f = f + a + k + w[g];
+		b = b + ((f << sh[i]) | (f >> (32 - sh[i])));
+		a = tmp;
+	}
+	st[0] += a;
+	st[1] += b;
+	st[2] += c;
+	st[3] += d;
+}
+
+static int Opcode_Sys81_Md5(OpenBGI_t* o, Thread_t* t) // 81 EA (1.573 on): dst, src, size →
+{
+	uint32_t size = Thread_Pop(t);
+	const uint8_t* src = (const uint8_t*)PopPtr(o, t);
+	uint8_t* dst = (uint8_t*)PopPtr(o, t);
+	uint32_t st[4] = {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u};
+	uint8_t tail[128];
+	uint32_t full = size / 64, rem = size % 64, i, padLen;
+	uint64_t bits = (uint64_t)size * 8;
+	if(!dst)
+		return 0;
+	for(i = 0; i < full; i++)
+		Md5Block(st, src + (size_t)i * 64);
+	memset(tail, 0, sizeof tail);
+	if(rem)
+		memcpy(tail, src + (size_t)full * 64, rem);
+	tail[rem] = 0x80;
+	padLen = rem < 56 ? 64 : 128;
+	for(i = 0; i < 8; i++)
+		tail[padLen - 8 + i] = (uint8_t)(bits >> (8 * i));
+	for(i = 0; i < padLen; i += 64)
+		Md5Block(st, tail + i);
+	for(i = 0; i < 16; i++)
+		dst[i] = (uint8_t)(st[i / 4] >> (8 * (i % 4)));
+	return 0;
+}
+
+/* ---- 81 EC / ED: named instance locks the script holds by id ---- */
+typedef struct Sys1Lock
+{
+	uint32_t id;
+	void* lock;
+	struct Sys1Lock* next;
+} Sys1Lock_t;
+static Sys1Lock_t* s_locks;
+static uint32_t s_lockCounter;
+
+// take the named lock: its id, 0 when it cannot be made or exists already
+static int Opcode_Sys81_MutexCreate(OpenBGI_t* o, Thread_t* t) // 81 EC (1.547 on): name → id
+{
+	const char* name = (const char*)PopPtr(o, t);
+	int exists = 0;
+	void* lock = name ? Host_InstanceLock(o, name, &exists) : NULL;
+	if(!lock)
+	{
+		Thread_Push(t, 0);
+		return 0;
+	}
+	if(exists)
+	{
+		Host_InstanceUnlock(o, lock);
+		Thread_Push(t, 0);
+		return 0;
+	}
+	{
+		Sys1Lock_t* n = (Sys1Lock_t*)BGI_Calloc(sizeof *n);
+		n->id = ++s_lockCounter;
+		n->lock = lock;
+		n->next = s_locks;
+		s_locks = n;
+		Thread_Push(t, n->id);
+	}
+	return 0;
+}
+
+static int Opcode_Sys81_MutexRelease(OpenBGI_t* o, Thread_t* t) // 81 ED (1.547 on): id → ok
+{
+	uint32_t id = Thread_Pop(t);
+	Sys1Lock_t **link = &s_locks, *n;
+	while(*link && (*link)->id != id)
+		link = &(*link)->next;
+	n = *link;
+	if(!n)
+	{
+		Thread_Push(t, 0);
+		return 0;
+	}
+	*link = n->next;
+	Host_InstanceUnlock(o, n->lock);
+	BGI_Free(n);
+	Thread_Push(t, 1);
+	return 0;
+}
+
+// ---- the 1.678 family (decoded against aokana_1685.exe) -------------------------------
+
+/* the primary language of the stored UI language ("81 02" / "81 03"): 1
+ * when it is Japanese (the low 10 bits of the LANGID are 0x11), 0 while
+ * none was set */
+static int Opcode_Sys81_IsUiLanguageJapanese(OpenBGI_t* o, Thread_t* t) // 81 01 (1.678 on): → f
+{
+	Thread_Push(t, ((uint32_t)o->ops.uiLanguage & 0x3ff) == 0x11);
+	return 0;
+}
+
+/* a random value below `max`: 0 for a max of 0, the draw modulo max for a
+ * positive max and -(draw modulo -max) for a negative one, keeping the
+ * sign of max (the original's DIV / NEG EDX pair over a rand_s draw).  The
+ * original draws a full 32-bit value; here two BGI_Rand draws make a
+ * 30-bit one. */
+static int Opcode_Sys81_RandModulo(OpenBGI_t* o, Thread_t* t) // 81 06 (1.678 on): max → v
+{
+	uint32_t max = Thread_Pop(t);
+	uint32_t v = 0;
+	if(max != 0)
+	{
+		uint32_t draw = ((uint32_t)BGI_Rand(o) << 15) | (uint32_t)BGI_Rand(o);
+		if((int32_t)max < 0)
+		{
+			v = draw % (0u - max);
+			v = 0u - v;
+		}
+		else
+			v = draw % max;
+	}
+	Thread_Push(t, v);
+	return 0;
+}
+
+/* the original's file examination (its class DCProcExamineHealthOfFile):
+ * the `name` pointer (top) and the `dir` word under it are popped; a NULL
+ * dir (the deeper word) answers 9, any other dir hands both to a probe of
+ * the game's folders and, when the file turns up, queues the examiner and
+ * lets the thread wait for its answer (the vendor stub returns 2, no push);
+ * when it does not, 1 is pushed.  The examiner has no counterpart here, so
+ * the nothing-found answer 1 is what gets pushed. */
+static int Opcode_Sys81_FileExamine(OpenBGI_t* o, Thread_t* t) // 81 34 (1.678 on): dir, name → code
+{
+	Thread_Pop(t); // the name: only the queued examiner reads it
+	uint32_t dir = Thread_Pop(t);
+	Thread_Push(t, dir ? 1 : 9);
+	return 0;
+}
+
+/* ---- 81 8C .. 8F: four script services whose vendor layers are stubs ----
+ *
+ * Each pops its operands, hands the resolved pointer - the deeper word;
+ * for "81 8C" / "81 8E" the top word is a plain value, for "81 8D" /
+ * "81 8F" a second pointer - to its service together with -1, and
+ * translates the status: 0 -> 0, 0x80000004 -> 1, 0x80000014 -> 2, any
+ * other through.  In aokana_1685 the four services are stubs that answer
+ * 0x80000004 (FUN_1400f6710 / f6700 / f66f0 / f66e0), so every call pops
+ * its operands and pushes 1; what they do in an engine that implements
+ * them is not decodable from that binary. */
+static int Opcode_Sys81_ServiceProbe1(OpenBGI_t* o, Thread_t* t) // 81 8C (1.678 on): ptr, value → 1
+{
+	Thread_Pop(t);
+	Thread_Pop(t);
+	Thread_Push(t, 1);
+	return 0;
+}
+
+static int Opcode_Sys81_ServiceProbe2(OpenBGI_t* o, Thread_t* t) // 81 8D (1.678 on): ptr, ptr → 1
+{
+	Thread_Pop(t);
+	Thread_Pop(t);
+	Thread_Push(t, 1);
+	return 0;
+}
+
+static int Opcode_Sys81_ServiceProbe3(OpenBGI_t* o, Thread_t* t) // 81 8E (1.678 on): ptr, value → 1
+{
+	Thread_Pop(t);
+	Thread_Pop(t);
+	Thread_Push(t, 1);
+	return 0;
+}
+
+static int Opcode_Sys81_ServiceProbe4(OpenBGI_t* o, Thread_t* t) // 81 8F (1.678 on): ptr, ptr → 1
+{
+	Thread_Pop(t);
+	Thread_Pop(t);
+	Thread_Push(t, 1);
+	return 0;
+}
+
 /* Fill o->vm.optable81 for the selected engine profile; the entries
  * name an opcode, its handler and the generations it exists in (see
  * Vm_Optable80Init in ops_sys.c for the rules) */
@@ -832,6 +1736,43 @@ void Vm_Optable81Init(OpenBGI_t* o)
 		{0x6B, Opcode_Sys81_KeptError, GEN_1_547, GEN_LAST},
 		{0xE9, Opcode_Sys81_HashBuffer, GEN_1_521, GEN_LAST},
 		{0x65, Opcode_Sys81_LockWindowPos, GEN_1_69_461, GEN_LAST},
+		{0x07, Opcode_Sys81_ReadSystemSlot, GEN_1_614, GEN_LAST},
+		{0x08, Opcode_Sys81_UserName, GEN_1_573, GEN_LAST},
+		{0x09, Opcode_Sys81_ComputerName, GEN_1_573, GEN_LAST},
+		{0x1D, Opcode_Sys81_PadEntrySet, GEN_1_535, GEN_LAST},
+		{0x27, Opcode_Sys81_TextEncodingOf, GEN_1_651, GEN_LAST},
+		{0x2C, Opcode_Sys81_FileGetTimes, GEN_1_573, GEN_LAST},
+		{0x2D, Opcode_Sys81_FileSetTimes, GEN_1_573, GEN_LAST},
+		{0x32, Opcode_Sys81_ReadLocalFile, GEN_1_573, GEN_LAST},
+		{0x36, Opcode_Sys81_DriveTypes, GEN_1_610, GEN_LAST},
+		{0x37, Opcode_Sys81_DiskFreeMB, GEN_1_610, GEN_LAST},
+		{0x39, Opcode_Sys81_ListArchive, GEN_1_588, GEN_LAST},
+		{0x3D, Opcode_Sys81_VolumeLabel, GEN_1_573, GEN_LAST},
+		{0x3E, Opcode_Sys81_DevicePowerState, GEN_1_573, GEN_LAST},
+		{0x48, Opcode_Sys81_SpawnBorrowerQuiet, GEN_1_647, GEN_LAST},
+		{0x61, Opcode_Sys81_GetFullscreenFit, GEN_1_547, GEN_LAST},
+		{0xB0, Opcode_Sys81_StringSimilarity, GEN_1_573, GEN_LAST},
+		{0xB7, Opcode_Sys81_ToUtf16, GEN_1_573, GEN_LAST},
+		{0xB8, Opcode_Sys81_MemFind, GEN_1_636, GEN_LAST},
+		{0xB9, Opcode_Sys81_MemFindAll, GEN_1_640, GEN_LAST},
+		{0xD0, Opcode_Sys81_PoolCreate, GEN_1_622, GEN_LAST},
+		{0xD1, Opcode_Sys81_PoolDestroy, GEN_1_622, GEN_LAST},
+		{0xD2, Opcode_Sys81_PoolStore, GEN_1_622, GEN_LAST},
+		{0xD3, Opcode_Sys81_PoolFree, GEN_1_622, GEN_LAST},
+		{0xD4, Opcode_Sys81_PoolGet, GEN_1_622, GEN_LAST},
+		{0xD5, Opcode_Sys81_PoolList, GEN_1_622, GEN_LAST},
+		{0xE0, Opcode_Sys81_RunElevated, GEN_1_573, GEN_LAST},
+		{0xEA, Opcode_Sys81_Md5, GEN_1_573, GEN_LAST},
+		{0xEC, Opcode_Sys81_MutexCreate, GEN_1_547, GEN_LAST},
+		{0xED, Opcode_Sys81_MutexRelease, GEN_1_547, GEN_LAST},
+		{0xF2, Opcode_Sys81_RunProcess, GEN_1_521, GEN_LAST},
+		{0x01, Opcode_Sys81_IsUiLanguageJapanese, GEN_1_678, GEN_LAST},
+		{0x06, Opcode_Sys81_RandModulo, GEN_1_678, GEN_LAST},
+		{0x34, Opcode_Sys81_FileExamine, GEN_1_678, GEN_LAST},
+		{0x8C, Opcode_Sys81_ServiceProbe1, GEN_1_678, GEN_LAST},
+		{0x8D, Opcode_Sys81_ServiceProbe2, GEN_1_678, GEN_LAST},
+		{0x8E, Opcode_Sys81_ServiceProbe3, GEN_1_678, GEN_LAST},
+		{0x8F, Opcode_Sys81_ServiceProbe4, GEN_1_678, GEN_LAST},
 	};
 	Vm_FillTable(o, o->vm.optable81, OPFAM_81, ops, BGI_COUNTOF(ops));
 }

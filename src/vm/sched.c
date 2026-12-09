@@ -151,6 +151,7 @@ void Vm_ResetSubsystems(OpenBGI_t* o)
 	Sound_ResetVolumes(o);
 	Sound_ClearTable(o);
 	DynMem_FreeAll(o);
+	Sys7f_FreeAll(o);
 	UserOp_Clear(o);
 	Knob_UnregisterAll(o);
 	Knob_ReleaseAll(o);

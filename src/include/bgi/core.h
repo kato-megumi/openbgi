@@ -336,6 +336,9 @@ struct OpenBGI
 		struct UserOp* userOps[USEROP_SLOTS]; // the registrations, NULL for a free slot
 		// src/vm/ops_base.c
 		struct WatchNode* watchList; // the registered regions; Watch_Clear frees them
+		// src/vm/ops_sys7f.c
+		Sys7fReg_t sys7fBlocks;  // "7F 80 .. 86": the memory blocks
+		Sys7fReg_t sys7fStrings; // "7F 88 .. 8B" (1.686: 87 .. 8A): the strings
 	} vm;
 
 	// what single instructions keep (src/vm/ops_*.c)

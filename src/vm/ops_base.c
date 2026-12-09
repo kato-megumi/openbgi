@@ -2002,7 +2002,7 @@ void Vm_TablesInit(OpenBGI_t* o)
 	Vm_OptableB0Init(o);
 	Vm_OptableC0Init(o);
 	// the families of the later builds (docs/dev/versions.md): no handlers yet
-	Vm_FillTable(o, o->vm.optable7F, OPFAM_7F, NULL, 0);
+	Vm_Optable7FInit(o);
 	Vm_Optable81Init(o);
 	Vm_FillTable(o, o->vm.optableD0, OPFAM_D0, NULL, 0);
 	Vm_FillTable(o, o->vm.optableE0, OPFAM_E0, NULL, 0);

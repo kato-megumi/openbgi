@@ -445,6 +445,25 @@ void CheckAlpha(OpenBGI_t* o, uint32_t level, Thread_t* t);         // 0.. 256
 void CheckMixRatio(OpenBGI_t* o, uint32_t ratio, Thread_t* t);      // 0.. 256
 void CheckTransparency(OpenBGI_t* o, uint32_t level, Thread_t* t);  // 0.. 256
 
+/* the registries of the "7F 80 .. 8B" block and string instructions
+ * (ops_sys7f.c): 256 slots each, `used` marks a live one, and the
+ * handles a script holds are 0x0FFF0000 | slot for a block and
+ * 0x0FFF1000 | slot for a string.  They are part of OpenBGI_t, zeroed
+ * with it. */
+typedef struct Sys7fEntry
+{
+	int used;
+	uint8_t* data;  // NULL for a block of size 0
+	uint32_t size;  // the bytes at data; a string's size counts its NUL
+} Sys7fEntry_t;
+typedef struct Sys7fReg
+{
+	Sys7fEntry_t slots[256];
+	uint32_t cursor; // the slot the next free-slot probe starts from
+} Sys7fReg_t;
+void Vm_Optable7FInit(OpenBGI_t* o); // fill o->vm.optable7F ("7F xx", 1.667 on)
+void Sys7f_FreeAll(OpenBGI_t* o);    // drop every block and string (reset and shutdown)
+
 // table initialisers, one per family (static data in the original); Vm_TablesInit calls them
 void Vm_OptableMainInit(OpenBGI_t* o);
 void Vm_Optable80Init(OpenBGI_t* o);

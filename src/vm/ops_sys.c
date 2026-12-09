@@ -104,9 +104,27 @@ static int Opcode_Sys_Random(OpenBGI_t* o, Thread_t* t) // 80 02: n → v
 	return 0;
 }
 
+// the last `count` (1 .. 600) frame-time entries, newest first, into dst
+// (present.c keeps the ring; the vendor's render loop writes it, here the
+// once-per-pass PresentFrame does); ok 1, 0 for any other count
+static int Opcode_Sys_GetFrameTimeLog(OpenBGI_t* o, Thread_t* t) // 80 03 (1.636 on): dst, count → ok
+{
+	uint32_t count = Thread_Pop(t);
+	uint32_t* dst = (uint32_t*)PopPtr(o, t);
+	Thread_Push(t, (uint32_t)Display_FrameTickCopy(o, dst, count));
+	return 0;
+}
+
 static int Opcode_Sys_GetTicks(OpenBGI_t* o, Thread_t* t) // 80 04: → ms (GetTicks)
 {
 	Thread_Push(t, GetTicks(o));
+	return 0;
+}
+
+// the tick of the last present, 0 before the first (present.c stamps it)
+static int Opcode_Sys_GetLastPresentTick(OpenBGI_t* o, Thread_t* t) // 80 09 (1.553 on): → ms
+{
+	Thread_Push(t, Display_LastPresentMs(o));
 	return 0;
 }
 
@@ -450,6 +468,50 @@ static int Opcode_Sys_ListFiles(OpenBGI_t* o, Thread_t* t) // 80 25: buf, bufSiz
 	if(fault)
 		ScriptError(o, MSG_SOMETHING_WRONG, t);
 	Thread_Push(t, buf ? (uint32_t)n : bytes);
+	return 0;
+}
+
+/* The names of the directories matching `pattern` (a plain FindFirstFile
+ * over the pattern as given, no search paths), "." and ".." left out,
+ * packed into buf (bufSize bytes) as consecutive NUL-terminated strings
+ * while they fit: the count written, 0 when nothing matches, -1 when a
+ * name does not fit (nothing more is written then).  At most `max` names
+ * (0: as many as there are). */
+static int Opcode_Sys_ListDirs(OpenBGI_t* o, Thread_t* t) // 80 26 (1.588 on): buf, bufSize, pattern, max → n
+{
+	uint32_t max = Thread_Pop(t);
+	const char* pattern = (const char*)PopPtr(o, t);
+	uint32_t bufSize = Thread_Pop(t);
+	char* buf = (char*)PopPtr(o, t);
+	OpenBGI_FindData_t fd;
+	FsFind_t* h = Fs_FindFirst(o, pattern, &fd);
+	uint32_t count = 0;
+	if(!h)
+	{
+		Thread_Push(t, 0);
+		return 0;
+	}
+	do
+	{
+		if(!(fd.attrs & OPENBGI_ATTR_DIRECTORY) || strcmp(fd.name, ".") == 0 || strcmp(fd.name, "..") == 0)
+			continue;
+		if(buf)
+		{
+			uint32_t len = (uint32_t)strlen(fd.name) + 1;
+			if(len > bufSize)
+			{
+				Fs_FindClose(h);
+				Thread_Push(t, 0xffffffffu);
+				return 0;
+			}
+			memcpy(buf, fd.name, len);
+			buf += len;
+			bufSize -= len;
+		}
+		count++;
+	} while((max == 0 || count < max) && Fs_FindNext(h, &fd));
+	Fs_FindClose(h);
+	Thread_Push(t, count);
 	return 0;
 }
 
@@ -1772,6 +1834,18 @@ static int Opcode_Sys_RingRemove(OpenBGI_t* o, Thread_t* t) // 80 9E (1.616 on):
 	return 0;
 }
 
+/* the flag of a decode-request queue (id, value 0 / 1): the queue registry
+ * the original keeps for its async decode machinery has no counterpart
+ * here (its records keep no flag, and loads run synchronously), so no id
+ * is ever known: the vendor's own answer for an unknown queue */
+static int Opcode_Sys_RingSetFlag(OpenBGI_t* o, Thread_t* t) // 80 9F (1.653 on): id, value → code
+{
+	Thread_Pop(t); // the value
+	Thread_Pop(t); // the queue id
+	Thread_Push(t, 1);
+	return 0;
+}
+
 // -------------------------------------------------------------------------
 // 80 A0 .. 80 AF : the event queue and display-object priorities
 // -------------------------------------------------------------------------
@@ -1975,6 +2049,78 @@ static int Opcode_Sys_DcfsDecode(OpenBGI_t* o, Thread_t* t) // 80 C5: dst, src �
 		BGI_Free(tmp);
 	}
 	Thread_Push(t, n);
+	return 0;
+}
+
+/* The worker the original starts for "80 CF" (a thread at
+ * THREAD_PRIORITY_HIGHEST that the calling thread waits for) decodes the
+ * data at `src` into `dst` and reports the decoded size:
+ *
+ *   SDC FORMAT 1.00   the SDC decoder (80 C1)
+ *   DSC FORMAT 1.00   decoded into a scratch buffer, which must come out at
+ *                     the size the header announces (at most 64 MB), then
+ *                     copied to dst; the scripts' loader of script files
+ *   CompressedBG___   the image, a RawImageHeader and its pixels
+ *   anything else     `param` bytes copied
+ *
+ * 0 when the data does not decode.  The wait task pushes the size when the
+ * worker is done; the port decodes on the spot, which a script cannot tell
+ * from the wait.  A NULL dst (the original allocates a buffer no script
+ * can reach) only measures. */
+#define DECODE_DSC_MAX 0x4000000u
+
+static uint32_t DecodeBuffer(OpenBGI_t* o, uint8_t* dst, const uint8_t* src, uint32_t param)
+{
+	uint32_t n = 0;
+	if(!src)
+		return 0;
+	if(SdcIsFormat(src))
+	{
+		uint32_t size = SdcOutSize(src);
+		uint8_t* out = dst ? dst : (uint8_t*)BGI_Alloc(size ? size : 1);
+		n = SdcDecode(o, out, src);
+		if(!dst)
+			BGI_Free(out);
+	}
+	else if(BGI_IsDsc(src))
+	{
+		uint32_t size = BGI_DscOutSize(src);
+		uint8_t* tmp;
+		if(size > DECODE_DSC_MAX)
+			return 0;
+		tmp = (uint8_t*)BGI_Alloc(size ? size : 1);
+		if(BGI_DscDecode(o, src, tmp) == size)
+		{
+			if(dst)
+				memcpy(dst, tmp, size);
+			n = size;
+		}
+		BGI_Free(tmp);
+	}
+	else if(BGI_IsCbg(src))
+	{
+		uint32_t size = BGI_CbgOutSize(src);
+		uint8_t* out = dst ? dst : (uint8_t*)BGI_Alloc(size);
+		if(BGI_CbgDecode(src, out) == 0)
+			n = size;
+		if(!dst)
+			BGI_Free(out);
+	}
+	else if(param)
+	{
+		if(dst)
+			memcpy(dst, src, param);
+		n = param;
+	}
+	return n;
+}
+
+static int Opcode_Sys_StartDecodeThread(OpenBGI_t* o, Thread_t* t) // 80 CF (1.599 on): dst, src, param → size
+{
+	uint32_t param = Thread_Pop(t);
+	const uint8_t* src = (const uint8_t*)PopPtr(o, t);
+	uint8_t* dst = (uint8_t*)PopPtr(o, t);
+	Thread_Push(t, DecodeBuffer(o, dst, src, param));
 	return 0;
 }
 
@@ -2533,6 +2679,14 @@ static int Opcode_Sys_GetWindowsDir(OpenBGI_t* o, Thread_t* t) // 80 FB: buf →
 	return 0;
 }
 
+/* the notice the uninstaller shows while it runs, into buf; the original
+ * formats its own product literal into it, without a length check */
+static int Opcode_Sys_UninstMessage(OpenBGI_t* o, Thread_t* t) // 80 EA (1.529 on): buf →
+{
+	sprintf((char*)PopPtr(o, t), "Uninstaller for %s is executing.", Engine_ProductName(o));
+	return 0;
+}
+
 /* associate file extension p1 with the game: HKCR\.<p1> = p2 (the
  * progid), HKCR\<p2> = p3 (the description), its DefaultIcon = p4 and its
  * Shell\Open\Command = p5; ok 1 when every key was written */
@@ -2609,7 +2763,9 @@ void Vm_Optable80Init(OpenBGI_t* o)
 		{0x00, Opcode_Sys_Srand, GEN_FIRST, GEN_LAST},
 		{0x01, Opcode_Sys_Rand, GEN_FIRST, GEN_LAST},
 		{0x02, Opcode_Sys_Random, GEN_FIRST, GEN_LAST},
+		{0x03, Opcode_Sys_GetFrameTimeLog, GEN_1_636, GEN_LAST},
 		{0x04, Opcode_Sys_GetTicks, GEN_FIRST, GEN_LAST},
+		{0x09, Opcode_Sys_GetLastPresentTick, GEN_1_553, GEN_LAST},
 		{0x05, Opcode_Sys_PerfCounter, GEN_1_69_461, GEN_LAST},
 		{0x08, Opcode_Sys_GetMousePos, GEN_FIRST, GEN_LAST},
 		{0x0A, Opcode_Sys_GetSysinfo, GEN_FIRST, GEN_LAST},
@@ -2641,6 +2797,7 @@ void Vm_Optable80Init(OpenBGI_t* o)
 		{0x21, Opcode_Sys_Gfree, GEN_FIRST, GEN_LAST},
 		{0x24, Opcode_Sys_CountFiles, GEN_FIRST, GEN_LAST},
 		{0x25, Opcode_Sys_ListFiles, GEN_FIRST, GEN_LAST},
+		{0x26, Opcode_Sys_ListDirs, GEN_1_588, GEN_LAST},
 		{0x27, Opcode_Sys_MoveFile, GEN_1_69_476, GEN_LAST},
 		{0x28, Opcode_Sys_Mkdir, GEN_FIRST, GEN_LAST},
 		{0x29, Opcode_Sys_Rmdir, GEN_FIRST, GEN_LAST},
@@ -2752,6 +2909,7 @@ void Vm_Optable80Init(OpenBGI_t* o)
 		{0x9C, Opcode_Sys_StrtabAdd, GEN_1_29, GEN_1_29},
 		{0x9D, Opcode_Sys_StrtabGet, GEN_1_29, GEN_1_29},
 		{0x9E, Opcode_Sys_RingRemove, GEN_1_610, GEN_LAST},
+		{0x9F, Opcode_Sys_RingSetFlag, GEN_1_647, GEN_LAST},
 		{0xA0, Opcode_Sys_MsgqGet, GEN_FIRST, GEN_LAST},
 		{0xA1, Opcode_Sys_MsgqPost, GEN_FIRST, GEN_LAST},
 		{0xA8, Opcode_Sys_SubobjSetEnabled, GEN_FIRST, GEN_LAST},
@@ -2772,6 +2930,7 @@ void Vm_Optable80Init(OpenBGI_t* o)
 		{0xC1, Opcode_Sys_SdcDecode, GEN_FIRST, GEN_LAST},
 		{0xC4, Opcode_Sys_DcfsEncodeAsync, GEN_FIRST, GEN_LAST},
 		{0xC5, Opcode_Sys_DcfsDecode, GEN_FIRST, GEN_LAST},
+		{0xCF, Opcode_Sys_StartDecodeThread, GEN_1_599, GEN_LAST},
 		{0xD0, Opcode_Sys_DictCreate, GEN_FIRST, GEN_LAST},
 		{0xD1, Opcode_Sys_DictDelete, GEN_FIRST, GEN_LAST},
 		{0xD2, Opcode_Sys_DictSet, GEN_FIRST, GEN_LAST},
@@ -2791,6 +2950,7 @@ void Vm_Optable80Init(OpenBGI_t* o)
 		{0xE3, Opcode_Sys_ShellOpen, GEN_FIRST, GEN_LAST},
 		{0xE8, Opcode_Sys_GetProductName, GEN_FIRST, GEN_LAST},
 		{0xE9, Opcode_Sys_HashFile, GEN_1_69_451, GEN_LAST},
+		{0xEA, Opcode_Sys_UninstMessage, GEN_1_494, GEN_LAST},
 		{0xEC, Opcode_Sys_CheckRegistration, GEN_FIRST, GEN_1_616}, // dropped by 1.616; the numbers return in 1.636 for the plug-ins
 		{0xED, Opcode_Sys_ReadComap, GEN_FIRST, GEN_1_616},
 		{0xEE, Opcode_Sys_MachineKey, GEN_FIRST, GEN_1_616},
