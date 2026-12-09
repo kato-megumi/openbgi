@@ -302,10 +302,20 @@ static const struct
 	{"AmairoChocolate2", "1.659.8", NULL, NULL},
 	{"HajiLove", "1.659.8", NULL, NULL},
 	{"Yumahorome", "1.662", "d3aba0d577667236", NULL},
+	{"OmoideKakaeteAiniKoi", "1.662", "0dd562b548a0edee", NULL},
+	{"JewelryHeartsAcademia", "1.667", "8c5f0ad6511bad8f", NULL},
 	{"ArcanaAlchemia", "1.667", "8e07d42f4e3df576", NULL},
+	{"KoinihaAmaegaHitsuyoudesu", "1.669", "ab791e98f1c01cb5", NULL},
 	{"HarukaAonoHanayomeni", "1.669", "6a3fd794bb81d38f", NULL},
-	{"AmairoChocolate3", "1.678", NULL, NULL},
+	{"AmairoChocolate3", "1.678", "a98ef45a9227b27f", NULL},
+	{"JewelrynightsArcadia", "1.685", "84af2bce5bb89592", NULL}, // 1.684, a 64-bit build: 1.685's profile (docs/dev/library.md)
+	{"YattemoDerarenaiHeyaniTojikomeraretanodeHikitsudzukiMottoYaruHanashi", "1.685", "4e0e68fa8026aa0b", NULL}, // 1.684, a 64-bit build
 	{"Subarashikihibi15th", "1.685", "171cbae0b6fa1978", NULL},
+	{"AoNoKanataNoFourRhythmUEDL", "1.685", "81c783cd0dfc252b", NULL},
+	{"AoNoKanataNoFourRhythmEX1UEDL", "1.685", "e38eb550b2bb962c", NULL},
+	{"AoNoKanataNoFourRhythmEX2UEDL", "1.685", "02ddd9195c44ed11", NULL},
+	{"HappyWeekend", "1.685", "d7a9a2e293f1aab5", NULL},
+	{"TriplePairing", "1.685", "b4b30b69867bdd31", NULL},
 };
 
 const char* Engine_ProductName(OpenBGI_t* o)
