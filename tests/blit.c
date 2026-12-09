@@ -577,12 +577,14 @@ static void TestHiddenSwitch(OpenBGI_t* o)
 	DispObj_Dtor(&parent);
 }
 
-/* A virtual object attached to a window follows the window's visibility
- * from 1.529 on, whatever its own show flag says: made while the window
- * was faded out (the panels copy the window's visibility into it, 0
- * then), it becomes visible when the window fades in.  In 1.69 build 472
- * its own flag counts.  A failure means the panels' buttons stop
- * answering after their window faded (after a load in senmomo). */
+/* A virtual object answers by its OWN show flag, in 1.636 and in 1.69
+ * build 472 alike: the owner's visibility does not delegate into it.
+ * (Vendor-verified on the amachoco title: a panel button whose own flag
+ * the fade-out copied to 0 stays unclickable until the flag is set again;
+ * delegating to the owner made every button of a faded-in panel answer at
+ * once, and swallowed the clicks of buttons that were never shown.)  A
+ * failure means the panels' buttons stop answering after their window
+ * faded (after a load in senmomo). */
 static void TestVirtualVisibility(OpenBGI_t* o)
 {
 	DispObj_t win;
@@ -594,11 +596,15 @@ static void TestVirtualVisibility(OpenBGI_t* o)
 	DispObj_SetFade(o, &win, 0x100);
 	VirtualObject_Ctor(o, &v, 2, &win);
 	CHECK(DispObj_AttachChild(o, &win, &v.obj, 0, 0));
-	v.obj.vt->setVisible(o, &v.obj, win.vt->isVisible(o, &win)); // as the panels do: 0 here
-	CHECK(!v.obj.vt->isVisible(o, &v.obj));
+	v.obj.vt->setVisible(o, &v.obj, 0); // as the panels leave it when their window was made
+	CHECK(!v.obj.vt->isVisible(o, &v.obj)); // its own flag decides, not the owner's
 	DispObj_SetFade(o, &win, 0);
-	CHECK(v.obj.vt->isVisible(o, &v.obj) && !v.obj.visible);
+	CHECK(!v.obj.vt->isVisible(o, &v.obj)); // the owner fading in does not show it
+	v.obj.vt->setVisible(o, &v.obj, 1);      // the panels set the flag when they show a button
+	CHECK(v.obj.vt->isVisible(o, &v.obj));
 	CHECK(Engine_SelectProfile(o, "1.69/472"));
+	CHECK(v.obj.vt->isVisible(o, &v.obj));
+	v.obj.vt->setVisible(o, &v.obj, 0);
 	CHECK(!v.obj.vt->isVisible(o, &v.obj));
 	DispObj_Dtor(&v.obj);
 	DispObj_Dtor(&win);

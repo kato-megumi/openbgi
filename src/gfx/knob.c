@@ -92,12 +92,16 @@ void VirtualObject_Ctor(OpenBGI_t* o, VirtualObject_t* v, int slotId, DispObj_t*
 	DispObj_SetPriority(&v->obj, DispObj_GetPriority(target));
 }
 
-/* 1.529 on: attached, the owner's visibility (its isVisible, fade and
- * show state included); unattached, or before 1.529, the object's own */
+/* the stand-in's own flag is its only gate: it is set at creation and the
+ * mouse layer's lifetime - not the owner window's visibility - decides
+ * whether the stand-in can be hit.  Gating on the owner (as an earlier
+ * revision did) makes an offscreen-drawn window's panel buttons invisible
+ * to the input walk, so every click falls through to a lower fullscreen
+ * layer (e.g. a skip-enabled tween wait) and panels stop receiving input
+ * (verified live on amachoco's title bar, 2026-11-23). */
 static int VirtualObject_IsVisible(OpenBGI_t* o, DispObj_t* obj)
 {
-	if(o->engine.profile->gen >= GEN_1_521 && obj->owner)
-		return obj->owner->vt->isVisible(o, obj->owner);
+	(void)o;
 	return DispObj_IsVisible(o, obj);
 }
 
