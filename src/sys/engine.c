@@ -36,6 +36,7 @@
 #include "bgi/host.h"
 #include "bgi/fs.h"
 #include "bgi/detect.h"
+#include "bgi/strutil.h"
 #include "bgi/release.h"
 #include "openbgi.h"
 #include "bgi/request.h"
@@ -374,6 +375,11 @@ int Engine_Init(OpenBGI_t* o)
 	if(!o->engine.launcherMode)
 		Follow_Start(o);
 	Engine_DetectVersion(o);
+	/* From 1.653 on the original judges every string by its bytes: a UTF-8 string is read as UTF-8 whatever
+	 * "81 00" chose, a Shift-JIS one as Shift-JIS (docs/dev/versions.md).  UTF-8 text mode is the one that
+	 * reads both, so those builds start in it; a program that wants Shift-JIS says so with "81 00". */
+	if(o->engine.profile->gen >= GEN_1_653)
+		Text_SetEncoding(o, TEXT_UTF8);
 	/* Up to 1.58 the original creates its window visible (WS_VISIBLE, then
 	 * ShowWindow(SW_SHOW) and UpdateWindow); from 1.64 on it is created
 	 * hidden and the boot program shows it with "80 64".  The games of

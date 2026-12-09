@@ -421,7 +421,7 @@ that have no handler.
 | `91 0A` (1.678 on) | A switch of the picture routines: answered, nothing changes. No handler in the older generations |
 | 1.678, 1.685 | 202 and 213 opcodes have no handler. The programs of Subarashiki Hibi 15th (1.685) use none of them |
 | `91 99` with 0 (1.667 on) | The original then places a glyph by the font's own widths. Here the glyphs get no gap |
-| UTF-8 strings without `81 00` (1.653 on) | The original reads a UTF-8 string as UTF-8 in either mode. Here only after `81 00` or `obgi.text_encoding(1)` |
+| Text mode of a boot program (1.653 on) | The original reads a UTF-8 string as UTF-8 in either mode. Here those builds start in UTF-8 text mode, which reads both; it is what the story text of Aokana EXTRA1 (UTF-8, no `81 00` call) needs. What the original's mode is for the text a program builds itself (`81 20` with mode 2, a character put by code) is not read: it follows the mode here |
 
 ## Text: two rules by version
 

@@ -314,7 +314,7 @@ static int Opcode_Sys81_ConvertText(OpenBGI_t* o, Thread_t* t) // 81 20 (1.653 o
 			memmove(dst, src, strlen(src) + 1);
 	}
 	else if(target == TEXT_UTF8)
-		Sjis_ToUtf8(src, dst, 0x10000, o->enc.textUtf8);
+		Sjis_ToUtf8(src, dst, 0x10000, 0);
 	else
 		Sjis_FromUtf8(src, dst, 0x10000);
 	Thread_Push(t, o->engine.profile->gen >= GEN_1_656 ? (uint32_t)strlen(dst) : 1u);
@@ -326,7 +326,7 @@ static int Opcode_Sys81_SjisToUtf8(OpenBGI_t* o, Thread_t* t) // 81 21 (1.653 on
 {
 	const char* src = (const char*)PopPtr(o, t);
 	char* dst = (char*)PopPtr(o, t);
-	Sjis_ToUtf8(src, dst, 0x10000, o->enc.textUtf8);
+	Sjis_ToUtf8(src, dst, 0x10000, 0);
 	return 0;
 }
 
