@@ -40,6 +40,8 @@
 #include "bgi/gfx/bmseq.h"
 #include "bgi/gfx/text.h"
 #include "bgi/gfx/font.h"
+#include "bgi/codec.h"
+#include "bgi/strutil.h"
 #include "bgi/core.h"
 
 // raise a script error on thread t with a formatted MSG_* text; does not return
@@ -3266,6 +3268,370 @@ static int Opcode_Gfx0_TargetGet(OpenBGI_t* o, Thread_t* t) // 90 FD: index → 
 	return 0;
 }
 
+#define MSG_GFX0_DST_INVALID MSG_SELECT( \
+	"\220\266\220\254\220\346\202\311\216w\222\350\202\263\202\352\202\275\203\162\203\142\203\147\203\175\203\142\203\166\040\133\040\045\144\040\135\040\202\315\226\263\214\370\202\305\202\267", \
+	"The bitmap [ %d ] specified as the generation destination is invalid")
+#define MSG_GFX0_BMP_INVALID MSG_SELECT( \
+	"\216w\222\350\202\263\202\352\202\275\203\162\203\142\203\147\203\175\203\142\203\166\040\133\040\045\144\040\135\040\202\315\226\263\214\370\202\305\202\267", \
+	"The specified bitmap [ %d ] is invalid")
+#define MSG_GFX0_TOO_MANY_PIXELS MSG_SELECT( \
+	"\216w\222\350\202\263\202\352\202\275\203\162\203\142\203\147\203\175\203\142\203\166\040\133\040\045\144\040\135\040\202\315\203\163\203\116\203\132\203\213\220\224\202\252\221\275\211\337\202\254\202\334\202\267", \
+	"The specified bitmap [ %d ] has too many pixels")
+#define MSG_GFX0_BAD_FORMAT MSG_SELECT( \
+	"\226\263\214\370\202\310\214\140\216\256\040\133\040\045\144\040\135\040\202\252\216w\222\350\202\263\202\352\202\334\202\265\202\275", \
+	"An invalid format [ %d ] was specified")
+#define MSG_GFX0_BAD_PARAMETER MSG_SELECT( \
+	"\226\263\214\370\202\310\203\160\203\211\203\201\201\133\203\136\040\133\040\045\144\040\135\040\202\252\216w\222\350\202\263\202\352\202\334\202\265\202\275", \
+	"An invalid parameter [ %d ] was specified")
+#define MSG_GFX0_BAD_DIRECTION MSG_SELECT( \
+	"\226\263\214\370\202\310\225\373\214\374\040\133\040\045\144\040\135\040\202\252\216w\222\350\202\263\202\352\202\334\202\265\202\275", \
+	"An invalid direction [ %d ] was specified")
+
+/* the game clock gate ("90 92", vendor DAT_0052E6DC): while it is nonzero
+ * the vendor's game-clock object holds the clock frozen (its only reader,
+ * the thunk at 0x00438950, runs `if (gate == 0) this->enabled = 1`); the
+ * port's tick source is the host's clock and has no gated game clock yet,
+ * so the value is kept faithful but unread, like 91 0A's stored globals */
+static uint32_t s_gfx0ClockGate;
+
+/* 90 92 (1.529 on): flag →
+ * freeze (nonzero) the game clock the animations run on, or release it */
+static int Opcode_Gfx0_SetClockGate(OpenBGI_t* o, Thread_t* t)
+{
+	s_gfx0ClockGate = Thread_Pop(t);
+	(void)o;
+	return 0;
+}
+
+/* 90 C1 (1.636 on): arc, name, out → taken
+ * whether `name` is still free in the archive `arc`: the index entries are
+ * compared loosely (the lookups' case-insensitive rule) and on a match the
+ * STORED entry name is copied to `out` and 0 (taken) is pushed; no match
+ * pushes 1 (free).  The archive failing to open has the original write a
+ * "#%03d" name into `out` from an unpinned register and push 0; the port
+ * leaves the buffer untouched and pushes 1 (documented divergence). */
+static int Opcode_Gfx0_BmpNameFree(OpenBGI_t* o, Thread_t* t)
+{
+	const char* arc = (const char*)PopPtr(o, t);
+	const char* name = (const char*)PopPtr(o, t);
+	char* out = (char*)PopPtr(o, t);
+	Thread_Push(t, (uint32_t)!ArcMgr_EntryNameFor(o, o->files.arcMgr, out, arc, name));
+	return 0;
+}
+
+// the mirror / flip fill of "90 C2" (FUN_00406110's two walks); the
+// vendor's statuses: 0x8000000a no source, 0x80000016 direction not 0/1,
+// 0x80000009 the slot could not be made
+static uint32_t Gfx0_MirrorCopy(OpenBGI_t* o, int dst, int src, int dir)
+{
+	Bmp_t s, d;
+	int bpp;
+	int y;
+	if(!BmpOp_GetInfo(o, &s, src))
+		return 0x8000000au;
+	if(dir != 0 && dir != 1)
+		return 0x80000016u;
+	if(!BmpOp_Create(o, dst, s.w, s.h, s.mode))
+		return 0x80000009u;
+	if(!BmpOp_GetInfo(o, &d, dst))
+		return 0x80000009u; // cannot follow a successful create
+	bpp = s.bpp;
+	if(dir == 0) // horizontal: every row walked backwards, pixel by pixel
+	{
+		for(y = 0; y < s.h; y++)
+		{
+			const uint8_t* sr = s.pixels + (size_t)y * s.pitch;
+			uint8_t* dr = d.pixels + (size_t)y * d.pitch;
+			int x;
+			for(x = 0; x < s.w; x++)
+				memcpy(dr + (size_t)(s.w - 1 - x) * bpp, sr + (size_t)x * bpp, bpp);
+		}
+	}
+	else // vertical: whole rows, bottom-up
+	{
+		for(y = 0; y < s.h; y++)
+			memcpy(d.pixels + (size_t)y * d.pitch,
+				s.pixels + (size_t)(s.h - 1 - y) * s.pitch, (size_t)s.w * bpp);
+	}
+	return 0;
+}
+
+/* 90 C2 (1.616 on): dst, src, dir →
+ * dst recreated with src's size and pixel mode and filled from it:
+ * direction 0 mirrors every row horizontally, direction 1 flips the rows
+ * bottom-up; another direction, a missing source or a slot that cannot
+ * be made is the vendor's fatal. */
+static int Opcode_Gfx0_BmpMirrorCopy(OpenBGI_t* o, Thread_t* t)
+{
+	int dir = (int)Thread_Pop(t);
+	int src = (int)Thread_Pop(t);
+	int dst = (int)Thread_Pop(t);
+	switch(Gfx0_MirrorCopy(o, dst, src, dir))
+	{
+		case 0x80000009u: GFX_ERROR(o, t, MSG_TONE_DST_INVALID, dst); break;
+		case 0x8000000au: GFX_ERROR(o, t, MSG_GEN_SRC_INVALID, src); break;
+		case 0x80000016u: GFX_ERROR(o, t, MSG_GFX0_BAD_DIRECTION, dir); break;
+	}
+	return 0;
+}
+
+/* the pending named raw-blob channel the pair "90 C6" / "90 C7" works on
+ * (the vendor's DCPrlddDtMngr, head DAT_0058d8a0, list DAT_0058d8b4): a
+ * LIFO of {name1, name2, blob copy, size} nodes with the names case-folded
+ * as the vendor's copies are (FUN_004a04a0 + FUN_004a05c0); a plain global
+ * there, nothing drains it here either */
+typedef struct Gfx0Data Gfx0Data_t;
+struct Gfx0Data
+{
+	char* name1;      // NULL when the producer passed a null pointer
+	char* name2;
+	uint8_t* blob;
+	uint32_t size;
+	Gfx0Data_t* next; // the nodes registered before this one
+};
+static Gfx0Data_t* s_gfx0Data;
+
+// NULL only pairs with NULL (FUN_00458480's rule)
+static int Gfx0_DataEq(const char* a, const char* b)
+{
+	return a ? (b && strcmp(a, b) == 0) : !b;
+}
+
+/* the pending blob of the case-folded (name1, name2): its size into *size
+ * always, copied when `dst` is given; with `remove` the node is dropped
+ * once the copy is made, as the vendor's fetch drops it before the parse.
+ * 1 on a hit. */
+static int Gfx0_DataLookup(OpenBGI_t* o, void* dst, uint32_t* size, const char* name1, const char* name2, int remove)
+{
+	Gfx0Data_t **link = &s_gfx0Data, *n = s_gfx0Data;
+	char fold1[0x104], fold2[0x104];
+	if(name1)
+	{
+		strcpy(fold1, name1);
+		SjisStrLwr(o, fold1);
+		name1 = fold1;
+	}
+	if(name2)
+	{
+		strcpy(fold2, name2);
+		SjisStrLwr(o, fold2);
+		name2 = fold2;
+	}
+	while(n)
+	{
+		if(Gfx0_DataEq(name1, n->name1) && Gfx0_DataEq(name2, n->name2))
+		{
+			*size = n->size;
+			if(dst)
+			{
+				memcpy(dst, n->blob, n->size);
+				if(remove)
+				{
+					*link = n->next;
+					BGI_Free(n->name1);
+					BGI_Free(n->name2);
+					BGI_Free(n->blob);
+					BGI_Free(n);
+				}
+			}
+			return 1;
+		}
+		link = &n->next;
+		n = n->next;
+	}
+	return 0;
+}
+
+/* 90 C6 (1.599 on): desc, name1, name2, size → taken
+ * the producer end of the channel: `desc` must be a raw image header (the
+ * depth word at +4 of 8, 16, 24, 32 or 48; FUN_00401fd0) or 0 is pushed
+ * (a null descriptor, which would fault in the original, counts as bad
+ * too).  Valid: when the pair is already pending nothing is stored and 1
+ * is pushed; otherwise the node goes on the LIFO and 0 is pushed (the
+ * push is `result == 0`, and the duplicate takes the xor eax,eax branch). */
+static int Opcode_Gfx0_DataRegister(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t size = Thread_Pop(t);
+	const char* name2 = (const char*)PopPtr(o, t);
+	const char* name1 = (const char*)PopPtr(o, t);
+	const uint8_t* desc = (const uint8_t*)PopPtr(o, t);
+	uint32_t bpp;
+	int created;
+	if(!desc)
+	{
+		Thread_Push(t, 0);
+		return 0;
+	}
+	bpp = *(const uint16_t*)(desc + 4);
+	if(!(bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32 || bpp == 48))
+	{
+		Thread_Push(t, 0);
+		return 0;
+	}
+	created = !Gfx0_DataLookup(o, NULL, &size, name1, name2, 0);
+	if(created)
+	{
+		Gfx0Data_t* n = (Gfx0Data_t*)BGI_Calloc(sizeof(Gfx0Data_t));
+		if(name1)
+		{
+			n->name1 = BGI_Strdup(name1);
+			SjisStrLwr(o, n->name1);
+		}
+		if(name2)
+		{
+			n->name2 = BGI_Strdup(name2);
+			SjisStrLwr(o, n->name2);
+		}
+		n->blob = (uint8_t*)BGI_Alloc(size ? size : 1);
+		memcpy(n->blob, desc, size);
+		n->size = size;
+		n->next = s_gfx0Data;
+		s_gfx0Data = n;
+	}
+	Thread_Push(t, (uint32_t)!created);
+	return 0;
+}
+
+/* 90 C7 (1.599 on): bmp, name1, name2, remove → found
+ * the consumer end: the pending blob of the pair (else the loader file
+ * cache's, which the lookup refreshes) is parsed into the slot as the
+ * engine's raw image (BmpOp_PutRaw; its 1 / 2 are the vendor's
+ * 0x80000004 / 0x80000008, and the handler of the original raises no
+ * dialog at all).  A miss pushes 0, a hit pushes 1 (again `result == 0`).
+ * With `remove` a channel hit drops the node at the fetch and, when the
+ * parse succeeds, moves the blob into the loader file cache
+ * (FUN_00440d00), so the next load no longer waits for the channel. */
+static int Opcode_Gfx0_DataLoad(OpenBGI_t* o, Thread_t* t)
+{
+	int remove = (int)Thread_Pop(t);
+	const char* name2 = (const char*)PopPtr(o, t);
+	const char* name1 = (const char*)PopPtr(o, t);
+	int bmp = (int)Thread_Pop(t);
+	uint32_t size = 0;
+	uint8_t* blob;
+	int fromChannel, r;
+	CheckBitmapNo(o, bmp, t);
+	fromChannel = Gfx0_DataLookup(o, NULL, &size, name1, name2, 0);
+	if(fromChannel)
+	{
+		blob = (uint8_t*)BGI_Alloc(size ? size : 1);
+		Gfx0_DataLookup(o, blob, &size, name1, name2, remove);
+	}
+	else if(Loader_CacheLookup(o, NULL, &size, name1, name2))
+	{
+		blob = (uint8_t*)BGI_Alloc(size ? size : 1);
+		Loader_CacheLookup(o, blob, &size, name1, name2); // the MRU refresh of the second FUN_00440d20
+	}
+	else
+	{
+		Thread_Push(t, 0); // nothing pending, nothing cached
+		return 0;
+	}
+	r = BmpOp_PutRaw(o, bmp, blob);
+	if(r == 0 && remove && fromChannel)
+		Loader_CacheAdd(o, name1, name2, blob, size);
+	BGI_Free(blob);
+	Thread_Push(t, (uint32_t)(r == 0));
+	return 0;
+}
+
+/* 90 C8 (1.588 on): 16 params, src, 2 pads, dst →
+ * the perspective mesh generator call (FUN_00405B90): pop18 is the
+ * destination bitmap and pop15 the source (invalid or missing they are
+ * the vendor dialogs 0x00512338 / 0x005121FC); the rest are the mesh
+ * parameters the undecoded FUN_004102d0 consumes.  That generator has no
+ * port counterpart, so the slots are validated with the vendor's statuses
+ * and texts, the parameters logged, and the picture left as it is. */
+static int Opcode_Gfx0_MeshBlit(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t v[18];
+	Bmp_t b;
+	int i;
+	for(i = 0; i < 18; i++)
+		v[i] = Thread_Pop(t);
+	if(!BmpOp_GetInfo(o, &b, (int)v[17]))
+		GFX_ERROR(o, t, MSG_GFX0_DST_INVALID, (int)v[17]);
+	if(!BmpOp_GetInfo(o, &b, (int)v[14]))
+		GFX_ERROR(o, t, MSG_GEN_SRC_INVALID, (int)v[14]);
+	Dbg_Log(o, "90 C8: mesh blit [%u] <- [%u] p=[%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u] (no generator)",
+		v[17], v[14], v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[15], v[16]);
+	return 0;
+}
+
+/* 90 CE (1.636 on): dest, outSize, bmp, format, quality →
+ * encode the bitmap (format 0 PNG, 1 JPEG at `quality`) into `dest` and
+ * store the blob's size at `outSize`.  The vendor's fatals: a slot with
+ * no bitmap (0x8000000a, "指定されたビットマップ [ %d ] は無効です"),
+ * more than 0x400000 pixels (0x80000006), a format other than 0/1
+ * (0x80000017), a JPEG quality above 100 (0x80000018).  The port has no
+ * PNG / JPEG encoder on this path: after the checks the size is written
+ * as 0 and nothing is encoded (the encoder-failure statuses 0x80000011,
+ * 0xfffffffe and 0xffffffff are unreachable here). */
+static int Opcode_Gfx0_EncodePicture(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t quality = Thread_Pop(t);
+	uint32_t format = Thread_Pop(t);
+	int bmp = (int)Thread_Pop(t);
+	uint32_t* outSize = (uint32_t*)PopPtr(o, t);
+	uint8_t* dest = (uint8_t*)PopPtr(o, t);
+	Bmp_t b;
+	if(!BmpOp_GetInfo(o, &b, bmp))
+		GFX_ERROR(o, t, MSG_GFX0_BMP_INVALID, bmp);
+	if((uint32_t)b.w * (uint32_t)b.h > 0x400000u)
+		GFX_ERROR(o, t, MSG_GFX0_TOO_MANY_PIXELS, bmp);
+	if(format > 1u)
+		GFX_ERROR(o, t, MSG_GFX0_BAD_FORMAT, (int)format);
+	if(format == 1u && quality > 100u)
+		GFX_ERROR(o, t, MSG_GFX0_BAD_PARAMETER, (int)quality);
+	(void)dest;
+	if(outSize)
+		*outSize = 0;
+	Dbg_Log(o, "90 CE: encode [%d] fmt %u q %u (no encoder), size 0", bmp, (unsigned)format, (unsigned)quality);
+	return 0;
+}
+
+// the z-parallax factor of FUN_0041fa80 as 16.16: 0x10000 when the value
+// or the denominator is 0, else s*2^32 / (s*2^16 + v) - a negative v
+// makes the factor larger (the divide is the unsigned 64-bit __alldiv,
+// the sum its ADC / SBB of the sign-extended v)
+static uint32_t Gfx0_FixedConv(int32_t v, uint32_t s)
+{
+	uint64_t denom;
+	if(v == 0 || s == 0)
+		return 0x10000;
+	denom = ((uint64_t)s << 16) + (uint64_t)(int64_t)v;
+	return (uint32_t)(((uint64_t)s << 32) / denom);
+}
+
+// the pack of FUN_00406440's tail: of the 64-bit product dim * conv, the
+// bits 16 .. 31 to the low half and 32 .. 47 to the high half's low 16
+static uint32_t Gfx0_PackScale(int32_t dim, uint32_t conv)
+{
+	uint64_t p = (uint64_t)((int64_t)dim * (int64_t)(uint64_t)(uint32_t)conv);
+	return (uint32_t)p >> 16 | (uint32_t)(p >> 32) << 16;
+}
+
+/* 90 CF (1.640 on): dest, desc, x, y →
+ * the parallax pair the background views carry: each coordinate becomes a
+ * 16.16 factor by the descriptor's z word at +8 (FUN_0041fa80 above),
+ * it is multiplied with the descriptor's width at +0 / height at +4 and
+ * the two packed words go to `dest`.  A null descriptor or destination
+ * (which would fault in the original) does nothing. */
+static int Opcode_Gfx0_PackParallax(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t y = Thread_Pop(t);
+	uint32_t x = Thread_Pop(t);
+	const uint32_t* desc = (const uint32_t*)PopPtr(o, t);
+	uint32_t* dest = (uint32_t*)PopPtr(o, t);
+	(void)o;
+	if(desc && dest)
+	{
+		dest[0] = Gfx0_PackScale((int32_t)desc[0], Gfx0_FixedConv((int32_t)desc[2], x));
+		dest[1] = Gfx0_PackScale((int32_t)desc[1], Gfx0_FixedConv((int32_t)desc[2], y));
+	}
+	return 0;
+}
+
 // -------------------------------------------------------------------------
 // the table
 // -------------------------------------------------------------------------
@@ -3418,6 +3784,7 @@ void Vm_Optable90Init(OpenBGI_t* o)
 		{0x8D, Opcode_Gfx2_WindowDrawToFrame, GEN_FIRST, GEN_1_64},
 		{0x90, Opcode_Gfx0_TextOut, GEN_FIRST, GEN_LAST},
 		{0x91, Opcode_Gfx0_TextSetMode, GEN_FIRST, GEN_LAST},
+		{0x92, Opcode_Gfx0_SetClockGate, GEN_1_521, GEN_LAST},
 		{0x94, Opcode_Gfx0_TextSetCharInterval, GEN_FIRST, GEN_LAST},
 		{0x95, Opcode_Gfx0_TextSetScroll, GEN_FIRST, GEN_LAST},
 		{0x96, Opcode_Gfx0_TextSetFade, GEN_FIRST, GEN_LAST},
@@ -3471,7 +3838,14 @@ void Vm_Optable90Init(OpenBGI_t* o)
 		{0xC3, Opcode_Gfx0_HalfSize, GEN_1_599, GEN_LAST},
 		{0xC4, Opcode_Gfx0_BmpLoadPicture, GEN_1_553, GEN_LAST},
 		{0xC5, Opcode_Gfx0_BmpSavePicture, GEN_1_553, GEN_LAST},
+		{0xC1, Opcode_Gfx0_BmpNameFree, GEN_1_636, GEN_LAST},
+		{0xC2, Opcode_Gfx0_BmpMirrorCopy, GEN_1_616, GEN_LAST},
+		{0xC6, Opcode_Gfx0_DataRegister, GEN_1_599, GEN_LAST},
+		{0xC7, Opcode_Gfx0_DataLoad, GEN_1_599, GEN_LAST},
+		{0xC8, Opcode_Gfx0_MeshBlit, GEN_1_588, GEN_LAST},
 		{0xCA, Opcode_Gfx0_FitBicubic, GEN_1_610, GEN_LAST},
+		{0xCE, Opcode_Gfx0_EncodePicture, GEN_1_622, GEN_LAST},
+		{0xCF, Opcode_Gfx0_PackParallax, GEN_1_640, GEN_LAST},
 		{0xCC, Opcode_Gfx0_ToneCurveRegister, GEN_1_610, GEN_LAST},
 		{0xCD, Opcode_Gfx0_ToneCurveApply, GEN_1_610, GEN_LAST},
 		{0xE0, Opcode_Gfx0_GroupCreate, GEN_FIRST, GEN_LAST},

@@ -198,6 +198,26 @@ static int FileSet_ArcNameFor(OpenBGI_t* o, FileSet_t* s, char* dst, const char*
 	return s->vt->contains(o, s, name);
 }
 
+/* "90 C1": the STORED index name of the entry that matches `name`
+ * (case-insensitively, as every lookup here) copied to dst (when given);
+ * 1 when there is one.  The index keeps its names lower-cased, so that is
+ * the form the copy carries. */
+static int FileSet_EntryNameFor(OpenBGI_t* o, FileSet_t* s, char* dst, const char* name)
+{
+	char buf[0x104];
+	int i;
+	strcpy(buf, name);
+	SjisStrLwr(o, buf);
+	for(i = 0; i < s->count; i++)
+		if(strcmp(s->entries[i].name, buf) == 0)
+		{
+			if(dst)
+				strcpy(dst, s->entries[i].name);
+			return 1;
+		}
+	return 0;
+}
+
 /*
  * Read `size` bytes from offset `off` of the entry `name` into dst; size 0
  * means "the whole entry".  Returns the number of bytes read, or
@@ -292,7 +312,7 @@ static uint32_t FileSet_Reset(OpenBGI_t* o, FileSet_t* s, const char* path)
 }
 
 static const FileSetVtbl_t FileSet_Vtbl = {
-	FileSet_Destroy, FileSet_Contains, FileSet_ArcNameFor,
+	FileSet_Destroy, FileSet_Contains, FileSet_ArcNameFor, FileSet_EntryNameFor,
 	FileSet_ReadRange, FileSet_SizeOf, FileSet_Matches, FileSet_Reset};
 
 // -------------------------------------------------------------------------
@@ -333,6 +353,20 @@ int ArcMgr_ArcNameFor(OpenBGI_t* o, FileSet_t* mgr, char* dst, const char* arc, 
 		return mgr->vt->arcNameFor(o, mgr, dst, name);
 	n = ArcMgr_NextNode(mgr);
 	return n ? ArcMgr_ArcNameFor(o, n, dst, arc, name) : 0;
+}
+
+/* "90 C1" ("1.636" on): the stored index name of `name` of the archive
+ * `arc` into dst (NULL there leaves the buffer alone); 0 when no entry
+ * matches or the archive cannot be opened (the caller tells the two
+ * apart, as the original's open-failure path does).  A list archive
+ * answers with the member that has it, as ArcNameFor does. */
+int ArcMgr_EntryNameFor(OpenBGI_t* o, FileSet_t* mgr, char* dst, const char* arc, const char* name)
+{
+	FileSet_t* n;
+	if(mgr->vt->matches(o, mgr, arc))
+		return mgr->vt->entryNameFor(o, mgr, dst, name);
+	n = ArcMgr_NextNode(mgr);
+	return n ? ArcMgr_EntryNameFor(o, n, dst, arc, name) : 0;
 }
 
 // read the whole entry; see ArcMgr_ReadRange for the result
@@ -553,6 +587,20 @@ static uint32_t FileSetList_SizeOf(OpenBGI_t* o, FileSet_t* s, const char* name)
 	return r;
 }
 
+// the stored entry name from the first member that has the file; 1 when found
+static int FileSetList_EntryNameFor(OpenBGI_t* o, FileSet_t* s, char* dst, const char* name)
+{
+	char path[0x104];
+	int i;
+	for(i = 0; i < s->listCount; i++)
+	{
+		sprintf(path, "%s\\%s", s->dir, s->list[i]);
+		if(ArcMgr_EntryNameFor(o, s->inner, dst, path, name))
+			return 1;
+	}
+	return 0;
+}
+
 /* "81 3C" for a list: a path whose file name is one of the members is
  * reset in the members' private chain; a path that is no member - or the
  * member's reset found nothing - goes on down the main chain.  A path
@@ -580,7 +628,7 @@ static uint32_t FileSetList_Reset(OpenBGI_t* o, FileSet_t* s, const char* path)
 }
 
 static const FileSetVtbl_t FileSetList_Vtbl = {
-	FileSetList_Destroy, FileSetList_Contains, FileSetList_ArcNameFor,
+	FileSetList_Destroy, FileSetList_Contains, FileSetList_ArcNameFor, FileSetList_EntryNameFor,
 	FileSetList_ReadRange, FileSetList_SizeOf, FileSetList_Matches, FileSetList_Reset};
 
 /* "80 38": register the pseudo archive `name` that stands for the
@@ -727,7 +775,8 @@ int FileCache_Lookup(OpenBGI_t* o, FileCache_t* c, void* dst, uint32_t* size, co
 	}
 	if(!e)
 		return 0;
-	memcpy(dst, e->data, e->size);
+	if(dst)
+		memcpy(dst, e->data, e->size);
 	*size = e->size;
 	*link = e->next;
 	e->next = c->head;

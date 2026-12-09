@@ -109,6 +109,126 @@ static int Opcode_Gfx2_VecDistLinear(OpenBGI_t* o, Thread_t* t) // 92 11: slot, 
 	return 0;
 }
 
+// 92 13, 92 1B : pixel recolour and the drop-shadow mask
+// -------------------------------------------------------------------------
+
+/* 92 13 (1.529 on): dst colour, src colour, bmp → code
+ * Every pixel of the bitmap equal to `src colour` becomes `dst colour`.
+ * RGB32 compares and replaces the low 24 bits (the top byte ends 0),
+ * ARGB32 with a zero-alpha source keeps the pixel's alpha, an ARGB32
+ * source with alpha compares the whole word; other 4-byte modes are
+ * scanned untouched.  code: 0 ok, 1 no bitmap, 2 fewer than 4 bytes per
+ * pixel (FUN_004903D0 -> FUN_00402900; the code is pushed, not raised). */
+static int Opcode_Gfx2_BmpColourReplace(OpenBGI_t* o, Thread_t* t)
+{
+	Bmp_t b;
+	uint32_t dstColour = Thread_Pop(t), srcColour = Thread_Pop(t), bmp = Thread_Pop(t);
+	uint32_t code = 1;
+	int x, y;
+
+	if(BmpMgr_GetInfo(o->gfx.bmpMgr, &b, bmp) && b.pixels)
+	{
+		code = 0;
+		if(b.bpp != 4)
+			code = 2;
+		else if(b.mode == PM_RGB32)
+		{
+			for(y = 0; y < b.h; y++)
+			{
+				uint32_t* p = (uint32_t*)(b.pixels + (size_t)y * (size_t)b.pitch);
+				for(x = 0; x < b.w; x++)
+					if((p[x] & 0xffffffu) == (srcColour & 0xffffffu))
+						p[x] = dstColour & 0xffffffu;
+			}
+		}
+		else if(b.mode == PM_ARGB32)
+		{
+			int low24 = srcColour <= 0xffffffu;
+			for(y = 0; y < b.h; y++)
+			{
+				uint32_t* p = (uint32_t*)(b.pixels + (size_t)y * (size_t)b.pitch);
+				for(x = 0; x < b.w; x++)
+				{
+					if(low24)
+					{
+						if((p[x] & 0xffffffu) == (srcColour & 0xffffffu))
+							p[x] = (p[x] & 0xff000000u) | (dstColour & 0xffffffu);
+					}
+					else if(p[x] == srcColour)
+						p[x] = dstColour;
+				}
+			}
+		}
+		// the other 4-byte modes (the vector and height maps): neither
+		// branch runs there either, and 0 is pushed - as in the original
+	}
+	Thread_Push(t, code);
+	return 0;
+}
+
+/* 92 1B (1.640 on): radius, src, dst → 0
+ * The drop-shadow mask: dst is made a fresh GRAY8 bitmap of src's size
+ * grown by 16 pixels on every side, every source pixel with a non-zero
+ * alpha adds its alpha (saturating bytes) over the (2r+1) x (2r+1) square
+ * centred on its own position moved by (8, 8), and the tail then erases
+ * the mask under the source's own alpha (d = d * (255 - a) >> 8 for
+ * a != 0) - only the ring around the source's ink survives.
+ * FUN_004906F0 -> FUN_00404460 -> FUN_00412880 / FUN_004128f0: the stamp
+ * is the PSRLQ 56 - 16r / PSLLQ (4 - r) * 8 window (2r+1 columns centred
+ * on +8 for every radius; the erasure walks the (8, 8)-offset view of the
+ * source's size, FUN_00409c00) and the erase is the GRAY8 tail of the
+ * 0x07 blit, FUN_00417750's FUN_00417da0.  Script errors: no source
+ * bitmap, radius outside 1 .. 3, the destination cannot be created, a
+ * source that is not ARGB32 (its mode is in the message). */
+static int Opcode_Gfx2_BmpBlurMask(OpenBGI_t* o, Thread_t* t)
+{
+	Bmp_t s, d;
+	int radius = (int)Thread_Pop(t), src = (int)Thread_Pop(t), dst = (int)Thread_Pop(t);
+	int x, y, k, j;
+
+	if(!BmpMgr_GetInfo(o->gfx.bmpMgr, &s, src) || !s.pixels)
+		GFX_ERROR(o, t, MSG_BLUR_SRC_INVALID, src);
+	if(radius < 1 || radius > 3)
+		GFX_ERROR(o, t, MSG_BLUR_BAD_RADIUS, radius);
+	if(!BmpMgr_Create(o->gfx.bmpMgr, dst, s.w + 16, s.h + 16, PM_GRAY8))
+		GFX_ERROR(o, t, MSG_BLUR_DST_INVALID, dst);
+	if(s.mode != PM_ARGB32)
+		GFX_ERROR(o, t, MSG_PIXEL_MODE_UNSUPPORTED, s.mode);
+	BmpMgr_GetInfo(o->gfx.bmpMgr, &d, dst);
+	for(y = 0; y < s.h; y++)
+	{
+		const uint8_t* sp = s.pixels + (size_t)y * (size_t)s.pitch + 3;
+		for(x = 0; x < s.w; x++, sp += 4)
+		{
+			uint32_t a = *sp;
+			if(!a)
+				continue;
+			for(k = -radius; k <= radius; k++)
+			{
+				uint8_t* dp = d.pixels + (size_t)(y + 8 + k) * (size_t)d.pitch + (size_t)(x + 8 - radius);
+				for(j = 0; j < 2 * radius + 1; j++, dp++)
+				{
+					uint32_t v = (uint32_t)*dp + a;
+					*dp = v > 255 ? 255 : (uint8_t)v;
+				}
+			}
+		}
+	}
+	for(y = 0; y < s.h; y++)
+	{
+		const uint8_t* sp = s.pixels + (size_t)y * (size_t)s.pitch + 3;
+		uint8_t* dp = d.pixels + (size_t)(y + 8) * (size_t)d.pitch + 8;
+		for(x = 0; x < s.w; x++, sp += 4, dp++)
+		{
+			uint32_t a = *sp;
+			if(a)
+				*dp = (uint8_t)(((uint32_t)(255 - a) * (uint32_t)*dp) >> 8);
+		}
+	}
+	Thread_Push(t, 0);
+	return 0;
+}
+
 // -------------------------------------------------------------------------
 // 92 18 .. 92 1F : grayscale derivation, plain text, local files
 // -------------------------------------------------------------------------
@@ -705,6 +825,206 @@ static int Opcode_Gfx2_VideoTexturePosition(OpenBGI_t* o, Thread_t* t)
 	return 0;
 }
 
+// 92 F6 (1.573 on): volume, bmp → code; the volume of the slot's video
+// texture.  The vendor checks the slot and its movie first (4 no such
+// slot, 1 no movie) and only then the volume (3 above 0x80); nothing
+// here can bind a movie ("92 F2" always fails with 1), so a live slot
+// answers 1 and the volume is never reached - as "92 F5" answers.
+static int Opcode_Gfx2_MovieSetVolume(OpenBGI_t* o, Thread_t* t)
+{
+	Bmp_t b;
+	int slot;
+	Thread_Pop(t); // the volume, past the guard the port cannot reach
+	slot = (int)Thread_Pop(t);
+	Thread_Push(t, BmpMgr_GetInfo(o->gfx.bmpMgr, &b, slot) ? 1u : 4u);
+	return 0;
+}
+
+// -------------------------------------------------------------------------
+// 92 31, 92 3D, 92 94, 92 95 : the object manager's generic answers
+// -------------------------------------------------------------------------
+
+// the generic delete behind "92 31" (FUN_00490CC0 -> FUN_0046c1b0 ->
+// FUN_0044ad90): the nine class tables in Gfx_FindObject's order (the
+// handle's class byte makes at most one match); 1 deleted, 0 unknown
+static int Gfx_ObjDelete(OpenBGI_t* o, Gfx_t* g, uint32_t h)
+{
+	return Gfx_SpriteDelete(o, g, h) || Gfx_FilterDelete(o, g, h) || Gfx_EffectorDelete(o, g, h)
+		|| Gfx_MapDelete(o, g, h) || Gfx_WindowDelete(o, g, h) || Gfx_ParticleDelete(o, g, h)
+		|| Gfx_RainDelete(o, g, h) || Gfx_KnobDelete(o, g, h) || Gfx_GroupDelete(o, g, h);
+}
+
+/* 92 31 (1.640 on): h → ok
+ * Delete the object of any class; 1 deleted, 0 for a handle that resolves
+ * nowhere (the vendor returns 1 - (FUN_0044ad90(h) != 0), and FUN_0044ad90
+ * answers 0 exactly when the release ran). */
+static int Opcode_Gfx2_ObjDelete(OpenBGI_t* o, Thread_t* t) // 92 31: h → ok
+{
+	Thread_Push(t, (uint32_t)Gfx_ObjDelete(o, o->gfx.gfx, Thread_Pop(t)));
+	return 0;
+}
+
+/* 92 3D (1.636 on): out → type
+ * The object under the mouse cursor: its id (4 bytes) into out and its
+ * type code 1 .. 10 pushed, -1 when nothing is picked.  The vendor asks
+ * the z-ordered snapshot of every live object (FUN_0044a3b0) through the
+ * window's hit tests (FUN_004788b0); the port's compositor exposes no
+ * object iteration for it, so the vendor's own nothing-picked answer
+ * (-1, out untouched) is the whole body - as "90 3D" answers per object. */
+static int Opcode_Gfx2_PickObjectUnderCursor(OpenBGI_t* o, Thread_t* t)
+{
+	PopPtr(o, t);
+	Thread_Push(t, 0xFFFFFFFFu);
+	return 0;
+}
+
+/* 92 94 (1.659 on): id, out → count
+ * Detach the stored capture blob of `id` (the store behind FUN_0043a6b0,
+ * DAT_0058d894) into out and push its element count.  The port has no
+ * capture subsystem, so the store is always empty and the vendor's own
+ * not-found answer - 0, out untouched - is the whole body (the "91 DB"
+ * precedent). */
+static int Opcode_Gfx2_TakeStoredData(OpenBGI_t* o, Thread_t* t)
+{
+	Thread_Pop(t); // id
+	PopPtr(o, t);
+	Thread_Push(t, 0);
+	return 0;
+}
+
+/* 92 95 (1.659 on): h → prop
+ * The window's +0x3a0 field (FUN_0046d1b0 -> FUN_00431480; a fatal for a
+ * handle that resolves nowhere).  The vendor's constructor stores 0 and
+ * only its window text draw writes the field (the last glyph's ABC
+ * record); the port's window model keeps no such field, so 0 is the
+ * answer for every resolvable window. */
+static int Opcode_Gfx2_WindowGetProp(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t h = Thread_Pop(t);
+	if(!Gfx_FindWindow(o->gfx.gfx, h))
+		ScriptError(o, MSG_BAD_WINDOW_HANDLE, t);
+	Thread_Push(t, 0);
+	return 0;
+}
+
+// -------------------------------------------------------------------------
+// 92 0E / 92 0F : the per-font extended glyph information
+// -------------------------------------------------------------------------
+
+/* The extended glyph info of a face (aokana's font manager keeps it
+ * in 0x80-byte entries at mgr+0x190: the name, the two 16.16 scales,
+ * the two 16.16 offsets and the spacing).  The port has no font
+ * manager table for it: the values are kept in a process-global store,
+ * as the vendor's is, and the live windows the vendor would rebuild
+ * keep their font numbers here. */
+typedef struct Gfx2FontExt
+{
+	char name[0x20];
+	int32_t sx, sy, dx, dy, spacing;
+} Gfx2FontExt_t;
+
+#define GFX2_FONT_EXT_MAX 8
+
+static Gfx2FontExt_t s_gfx2FontExt[GFX2_FONT_EXT_MAX];
+static uint32_t s_gfx2FontExtCount;
+
+static Gfx2FontExt_t* Gfx2FontExtFind(const char* name)
+{
+	uint32_t i;
+	for(i = 0; i < s_gfx2FontExtCount; i++)
+		if(strcmp(s_gfx2FontExt[i].name, name) == 0)
+			return &s_gfx2FontExt[i];
+	return NULL;
+}
+
+/* the spacing of 92 0E / 92 0F: 16.16 in [-1, 1] (aokana
+ * FUN_140069890); the vendor's message takes the value as a float */
+static void Gfx2_CheckFontSpacing(OpenBGI_t* o, Thread_t* t, int32_t spacing)
+{
+	if((uint32_t)(spacing + 0x10000) > 0x20000)
+		GFX_ERROR(o, t, "An invalid spacing adjustment [ %.03f ] was specified", spacing / 65536.0);
+}
+
+/* the scales and offsets of 92 0E: the 91 0E face-adjustment checks
+ * (the scales 16.16 in 1.0 .. 2.0, a zero x scale standing for the y
+ * one, the offsets at most 1 - 1 / s); all-zero is the plain default
+ * and passes without them */
+static void Gfx2_CheckFontExt(OpenBGI_t* o, Thread_t* t, int32_t sx, int32_t sy, int32_t dx, int32_t dy)
+{
+	int32_t sxv;
+
+	if(sx == 0 && sy == 0 && dx == 0 && dy == 0)
+		return;
+	if((sx != 0 && (sx < 0x10000 || sx > 0x20000)) || sy < 0x10000 || sy > 0x20000)
+		GFX_ERROR(o, t, MSG_BAD_FACE_SCALE, (unsigned)sx, (unsigned)sy);
+	sxv = sx ? sx : sy;
+	if(dx > (int32_t)(65536.0 - 4294967296.0 / sxv) || dy > (int32_t)(65536.0 - 4294967296.0 / sy))
+		GFX_ERROR(o, t, MSG_BAD_FACE_COORDS, (unsigned)dx, (unsigned)dy);
+}
+
+/* 92 0E (1.667 on): name, count, rec →
+ * The extended info of the face `name`: count (4 or 5, anything else
+ * is a script error naming the count) words at rec - the two 16.16
+ * scales, the two 16.16 offsets and, when count is 5, the spacing; a
+ * count of 4 stores a zero spacing.  The values are checked (the
+ * spacing first, as the original checks them), then the entry is
+ * created on any name or updated: the vendor re-applies an unchanged
+ * entry and rebuilds the windows that use the face when it changed.
+ * The port keeps the values; its windows hold font numbers, not
+ * faces, so there is nothing to rebuild.  Void. */
+static int Opcode_Gfx2_SetFontExt(OpenBGI_t* o, Thread_t* t)
+{
+	const int32_t* rec = (const int32_t*)PopPtr(o, t);
+	int32_t count = (int32_t)Thread_Pop(t);
+	const char* name = (const char*)PopPtr(o, t);
+	Gfx2FontExt_t* e;
+	int32_t vals[5];
+	int i;
+
+	if(count != 4 && count != 5)
+		GFX_ERROR(o, t, "An invalid parameter count [ %d ] was specified", count);
+	for(i = 0; i < count; i++)
+		vals[i] = rec[i];
+	for(; i < 5; i++)
+		vals[i] = 0;
+	Gfx2_CheckFontSpacing(o, t, vals[4]);
+	Gfx2_CheckFontExt(o, t, vals[0], vals[1], vals[2], vals[3]);
+	e = Gfx2FontExtFind(name);
+	if(!e)
+	{
+		if(s_gfx2FontExtCount >= GFX2_FONT_EXT_MAX)
+			return 0; // the vendor's manager grows; the first entry keeps its values
+		e = &s_gfx2FontExt[s_gfx2FontExtCount++];
+		snprintf(e->name, sizeof e->name, "%s", name);
+	}
+	e->sx = vals[0];
+	e->sy = vals[1];
+	e->dx = vals[2];
+	e->dy = vals[3];
+	e->spacing = vals[4];
+	return 0;
+}
+
+/* 92 0F (1.685 on): name, spacing →
+ * The spacing part alone: checked as 0E's and before the lookup, and
+ * the face must have been registered by an earlier 92 0E - a script
+ * error names it otherwise.  The vendor applies the value to the
+ * matching windows too; the port's windows hold font numbers, not
+ * faces.  Void. */
+static int Opcode_Gfx2_SetFontSpacing(OpenBGI_t* o, Thread_t* t)
+{
+	int32_t spacing = (int32_t)Thread_Pop(t);
+	const char* name = (const char*)PopPtr(o, t);
+	Gfx2FontExt_t* e;
+
+	Gfx2_CheckFontSpacing(o, t, spacing);
+	e = Gfx2FontExtFind(name);
+	if(!e)
+		GFX_ERROR(o, t, "The extended information of the font [ %s ] is not registered", name);
+	e->spacing = spacing;
+	return 0;
+}
+
 /* Fill o->vm.optable92 for the selected engine profile.  Each entry
  * names the opcode, its handler and the generations that have it
  * (GEN_FIRST .. GEN_LAST for one that never changed), see Vm_FillTable. */
@@ -714,6 +1034,8 @@ void Vm_Optable92Init(OpenBGI_t* o)
 		{0x14, Opcode_Gfx2_PreloadImage, GEN_1_69_476, GEN_LAST},
 		{0x15, Opcode_Gfx2_PreloadClear, GEN_1_69_476, GEN_LAST},
 		{0x12, Opcode_Gfx2_BmpSetBaseSize, GEN_1_535, GEN_LAST},
+		{0x13, Opcode_Gfx2_BmpColourReplace, GEN_1_521, GEN_LAST},
+		{0x1B, Opcode_Gfx2_BmpBlurMask, GEN_1_640, GEN_LAST},
 		{0x16, Opcode_Gfx2_BmpBaseSize, GEN_1_521, GEN_LAST},
 		{0x17, Opcode_Gfx2_BmpGetPixel, GEN_1_521, GEN_LAST},
 		{0x97, Opcode_Gfx2_SetRubyFontEx, GEN_1_610, GEN_LAST},
@@ -726,6 +1048,7 @@ void Vm_Optable92Init(OpenBGI_t* o)
 		{0xF0, Opcode_Gfx2_MoviePlayArc, GEN_1_494, GEN_LAST},
 		{0xF1, Opcode_Gfx2_SeqLoad, GEN_1_547, GEN_LAST},
 		{0xF2, Opcode_Gfx2_VideoTextureAttach, GEN_1_494, GEN_LAST},
+		{0xF6, Opcode_Gfx2_MovieSetVolume, GEN_1_573, GEN_LAST},
 		{0xF4, Opcode_Gfx2_VideoTextureControl, GEN_1_547, GEN_LAST},
 		{0xF5, Opcode_Gfx2_VideoTexturePosition, GEN_1_573, GEN_LAST},
 		{0x1A, Opcode_Gfx2_AlphaToScreenGray, GEN_1_69_476, GEN_LAST},
@@ -749,6 +1072,12 @@ void Vm_Optable92Init(OpenBGI_t* o)
 		{0x90, Opcode_Gfx2_TextOutStyled, GEN_FIRST, GEN_LAST},
 		{0x91, Opcode_Gfx2_DrawTextStyled, GEN_FIRST, GEN_LAST},
 		{0x9C, Opcode_Gfx2_BmpDrawTextStyled, GEN_FIRST, GEN_LAST},
+		{0x0E, Opcode_Gfx2_SetFontExt, GEN_1_678, GEN_LAST},
+		{0x0F, Opcode_Gfx2_SetFontSpacing, GEN_1_685, GEN_LAST},
+		{0x31, Opcode_Gfx2_ObjDelete, GEN_1_640, GEN_LAST},
+		{0x3D, Opcode_Gfx2_PickObjectUnderCursor, GEN_1_636, GEN_LAST},
+		{0x94, Opcode_Gfx2_TakeStoredData, GEN_1_659, GEN_LAST},
+		{0x95, Opcode_Gfx2_WindowGetProp, GEN_1_659, GEN_LAST},
 	};
 	Vm_FillTable(o, o->vm.optable92, OPFAM_92, ops, BGI_COUNTOF(ops));
 }

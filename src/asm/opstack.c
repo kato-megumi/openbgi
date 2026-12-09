@@ -896,5 +896,15 @@ const AsmOpStack_t kAsmOpStack[] = {
 	{0x81, 0x8d, GEN_1_678, GEN_LAST, 2, 1},
 	{0x81, 0x8e, GEN_1_678, GEN_LAST, 2, 1},
 	{0x81, 0x8f, GEN_1_678, GEN_LAST, 2, 1},
+	{0x91, 0x04, GEN_1_678, GEN_LAST, 6, 1},
+	{0x91, 0x05, GEN_1_678, GEN_LAST, 4, 1},
+	{0x91, 0xbc, GEN_1_685, GEN_LAST, 1, 1},
+	{0x91, 0xbd, GEN_1_685, GEN_LAST, 11, 1},
+	{0x91, 0xf8, GEN_1_678, GEN_LAST, 3, 1},
+	{0x91, 0xf9, GEN_1_678, GEN_LAST, 0, 1},
+	{0x91, 0xfa, GEN_1_678, GEN_LAST, 0, 1},
+	{0x91, 0xfb, GEN_1_678, GEN_LAST, 1, 1},
+	{0x92, 0x0e, GEN_1_678, GEN_LAST, 3, 0},
+	{0x92, 0x0f, GEN_1_685, GEN_LAST, 2, 0},
 };
 const size_t kAsmOpStackCount = sizeof kAsmOpStack / sizeof kAsmOpStack[0];

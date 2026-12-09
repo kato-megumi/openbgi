@@ -80,6 +80,7 @@ typedef struct FileSetVtbl
 	void (*destroy)(OpenBGI_t* o, FileSet_t* s);                                                                 // the virtual destructor: frees s and the chain after it
 	int (*contains)(OpenBGI_t* o, FileSet_t* s, const char* name);                                               // 1 when the archive has the entry
 	int (*arcNameFor)(OpenBGI_t* o, FileSet_t* s, char* dst, const char* name);                                  // the archive file holding the entry into dst; 1 when found
+	int (*entryNameFor)(OpenBGI_t* o, FileSet_t* s, char* dst, const char* name);                                // "90 C1": the stored entry name that matches into dst; 1 when found
 	uint32_t (*readRange)(OpenBGI_t* o, FileSet_t* s, void* dst, const char* name, uint32_t off, uint32_t size); // bytes read, or ARC_ERR_*
 	uint32_t (*sizeOf)(OpenBGI_t* o, FileSet_t* s, const char* name);                                            // the stored size, or ARC_ERR_NOT_FOUND
 	int (*matches)(OpenBGI_t* o, FileSet_t* s, const char* arcPath);                                             // 1 when this node is the archive `arcPath`
@@ -111,6 +112,7 @@ FileSet_t* FileSet_New(void);                                                   
 void FileSet_Delete(OpenBGI_t* o, FileSet_t* s);                                                                                    // destroy through the vtable, with the chain after it; NULL is allowed
 int ArcMgr_Exists(OpenBGI_t* o, FileSet_t* mgr, const char* arc, const char* name);                                                 // 1 when the entry exists
 int ArcMgr_ArcNameFor(OpenBGI_t* o, FileSet_t* mgr, char* dst, const char* arc, const char* name);                                  // the archive file holding the entry into dst (NULL: existence only); 1 when found
+int ArcMgr_EntryNameFor(OpenBGI_t* o, FileSet_t* mgr, char* dst, const char* arc, const char* name);                                // "90 C1": the stored name of the entry that matches (case-insensitive), into dst; 1 when found
 uint32_t ArcMgr_Read(OpenBGI_t* o, FileSet_t* mgr, void* dst, const char* arc, const char* name);                                   // the whole entry; bytes, or ARC_ERR_*
 uint32_t ArcMgr_ReadRange(OpenBGI_t* o, FileSet_t* mgr, void* dst, const char* arc, const char* name, uint32_t off, uint32_t size); // size 0: the whole entry; dst NULL: the size only
 uint32_t ArcMgr_SizeOf(OpenBGI_t* o, FileSet_t* mgr, const char* arc, const char* name);                                            // the stored size, or ARC_ERR_NOT_FOUND / ARC_ERR_OPEN
