@@ -874,6 +874,10 @@ const AsmOpName_t kAsmOpNames[] = {
 	{0xc0, 0x10, GEN_1_29, GEN_1_29, "ptcl_group_a"},
 	{0xc0, 0x14, GEN_1_29, GEN_1_29, "ptcl_bitmap_a"},
 	{0xc0, 0x15, GEN_1_29, GEN_1_29, "ptcl_param_a"},
+	{0x00, 0x55, GEN_1_644, GEN_LAST, "pow"},
+	{0x00, 0x5d, GEN_1_636, GEN_LAST, "vnorm"},
+	{0x00, 0x73, GEN_1_667, GEN_LAST, "pop"},
+	{0x00, 0x7c, GEN_1_492, GEN_LAST, "fontchoose"},
 };
 
 const size_t kAsmOpNameCount = sizeof kAsmOpNames / sizeof kAsmOpNames[0];

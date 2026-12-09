@@ -33,6 +33,7 @@
 #include "bgi/gfx/bmpops.h"
 #include "bgi/host.h"
 #include "bgi/core.h"
+#include "bgi/gfx/gfxmgr.h"
 #include <math.h>
 
 // ---- push immediates --------------------------------------------------------
@@ -731,6 +732,197 @@ static int Opcode_VecLen(OpenBGI_t* o, Thread_t* t) // 44: x, y, z → length
 }
 
 // 1.640 on: the product of two 16.16 numbers, through a 64-bit product
+static uint32_t RoundHalfUp(double v)
+{
+	double f = floor(v + 0.5);
+	return f >= -2147483648.0 && f < 2147483648.0 ? (uint32_t)(int32_t)f : 0x80000000u;
+}
+static int Opcode_Rotate3(OpenBGI_t* o, Thread_t* t) // 45 (1.654 on): az, ay, ax, src, dst →
+{
+	int32_t az = (int32_t)Thread_Pop(t), ay = (int32_t)Thread_Pop(t), ax = (int32_t)Thread_Pop(t);
+	const uint8_t* src = (const uint8_t*)PopPtr(o, t);
+	uint8_t* dst = (uint8_t*)PopPtr(o, t);
+	int32_t v[3];
+	memcpy(v, src, sizeof v);
+	double ra = ((double)ax * 3.141592653589793) / 11796480.0;
+	double ry = ((double)ay * 3.141592653589793) / 11796480.0;
+	double rz = ((double)az * 3.141592653589793) / 11796480.0;
+	double s0 = sin(ra), c0 = cos(ra);
+	double t0 = c0 * (double)v[1] - s0 * (double)v[2];
+	double t1 = c0 * (double)v[2] + s0 * (double)v[1];
+	double s1 = sin(ry), c1 = cos(ry);
+	double u1 = s1 * t1 + c1 * (double)v[0];
+	double u0 = c1 * t1 - s1 * (double)v[0];
+	double s2 = sin(rz), c2 = cos(rz);
+	uint32_t r[3];
+	r[0] = RoundHalfUp(c2 * u1 - s2 * t0);
+	r[1] = RoundHalfUp(c2 * t0 + s2 * u1);
+	r[2] = RoundHalfUp(u0);
+	memcpy(dst, r, sizeof r);
+	return 0;
+}
+
+static uint32_t SnapFix(float scaled)
+{
+	uint32_t v;
+	if(!(scaled >= -2147483648.0f && scaled < 2147483648.0f))
+		v = 0x80000000u;
+	else
+		v = (uint32_t)(int32_t)lrintf(scaled);
+	uint32_t base = v & 0xFFFF0000u, frac = v - base;
+	if(frac < 0x40u)
+		return base;
+	if(frac > 0xFFC0u)
+		return base + 0x10000u;
+	return v;
+}
+
+#define FIX_TO_FLOAT 1.52587890625e-05f // 2^-16
+
+// RCPSS / RSQRTSS: the hardware estimates (what the original's RCPPS / RSQRTSS use)
+static float RcpEstimate(float s)
+{
+	return 1.0f / s;
+}
+static float RsqrtEstimate(float s)
+{
+	return 1.0f / sqrtf(s);
+}
+// the reciprocal of s after one Newton step: 2r - (r * r) * s
+static float RcpRefined(float s)
+{
+	float r = RcpEstimate(s);
+	return (r + r) - (r * r) * s;
+}
+
+// pow in 16.16 (1.643 on): base, exp → base ^ exp.  Both operands go through float32 x 2^-16 to double; the result is rounded to float32 first
+static int Opcode_FixPow(OpenBGI_t* o, Thread_t* t) // 55 (1.643 on): base, exp → pow
+{
+	int32_t e = (int32_t)Thread_Pop(t), b = (int32_t)Thread_Pop(t);
+	float bf = (float)b * FIX_TO_FLOAT, ef = (float)e * FIX_TO_FLOAT;
+	float r = (float)pow((double)bf, (double)ef);
+	Thread_Push(t, SnapFix(r * 65536.0f));
+	return 0;
+}
+
+// 16.16 divide (1.636 on): a, b → a / b through float32 with a refined reciprocal; a zero divisor gives 0
+static int Opcode_FixDiv(OpenBGI_t* o, Thread_t* t) // 57 (1.636 on): a, b → a / b
+{
+	int32_t b = (int32_t)Thread_Pop(t), a = (int32_t)Thread_Pop(t);
+	uint32_t res = 0;
+	if(b != 0)
+		res = SnapFix(RcpRefined((float)b * FIX_TO_FLOAT) * ((float)a * FIX_TO_FLOAT) * 65536.0f);
+	Thread_Push(t, res);
+	return 0;
+}
+
+// the vector forms take three script pointers: the top is the right operand, then the left, then the destination
+static int Opcode_VecAdd(OpenBGI_t* o, Thread_t* t) // 58 (1.636 on): dst, a, b →
+{
+	const int32_t* b = (const int32_t*)PopPtr(o, t);
+	const int32_t* a = (const int32_t*)PopPtr(o, t);
+	int32_t* d = (int32_t*)PopPtr(o, t);
+	int32_t r[4];
+	for(int i = 0; i < 4; i++)
+		r[i] = (int32_t)((uint32_t)a[i] + (uint32_t)b[i]);
+	memcpy(d, r, sizeof r);
+	return 0;
+}
+
+static int Opcode_VecSub(OpenBGI_t* o, Thread_t* t) // 59 (1.636 on): dst, a, b →
+{
+	const int32_t* b = (const int32_t*)PopPtr(o, t);
+	const int32_t* a = (const int32_t*)PopPtr(o, t);
+	int32_t* d = (int32_t*)PopPtr(o, t);
+	int32_t r[4];
+	for(int i = 0; i < 4; i++)
+		r[i] = (int32_t)((uint32_t)a[i] - (uint32_t)b[i]);
+	memcpy(d, r, sizeof r);
+	return 0;
+}
+
+static int Opcode_VecFixMul(OpenBGI_t* o, Thread_t* t) // 5A (1.636 on): dst, a, b →
+{
+	const int32_t* b = (const int32_t*)PopPtr(o, t);
+	const int32_t* a = (const int32_t*)PopPtr(o, t);
+	int32_t* d = (int32_t*)PopPtr(o, t);
+	int32_t r[4];
+	for(int i = 0; i < 4; i++)
+		r[i] = (int32_t)(((int64_t)a[i] * (int64_t)b[i]) >> 16);
+	memcpy(d, r, sizeof r);
+	return 0;
+}
+
+// lane-wise 16.16 divide: dst[i] = a[i] / b[i] as in "57", a zero divisor lane is 0
+static int Opcode_VecFixDiv(OpenBGI_t* o, Thread_t* t) // 5B (1.636 on): dst, a, b →
+{
+	const int32_t* b = (const int32_t*)PopPtr(o, t);
+	const int32_t* a = (const int32_t*)PopPtr(o, t);
+	int32_t* d = (int32_t*)PopPtr(o, t);
+	uint32_t r[4];
+	for(int i = 0; i < 4; i++)
+		r[i] = b[i] == 0 ? 0 : SnapFix(RcpRefined((float)b[i] * FIX_TO_FLOAT) * ((float)a[i] * FIX_TO_FLOAT) * 65536.0f);
+	memcpy(d, r, sizeof r);
+	return 0;
+}
+
+/* normalise (1.636 on): dst, src →.  len2 = x^2 + (y^2 + z^2) over the
+ * first three lanes as float32 x 2^-16; positive: inv = one Newton step on
+ * RSQRTSS, lanes = [x, y, z] * inv and len2 * inv (the fourth lane is the
+ * length, not the input w); zero: all lanes 0 */
+static int Opcode_VecNorm(OpenBGI_t* o, Thread_t* t) // 5D (1.636 on): dst, src →
+{
+	const int32_t* src = (const int32_t*)PopPtr(o, t);
+	int32_t* dst = (int32_t*)PopPtr(o, t);
+	float x = (float)src[0] * FIX_TO_FLOAT, y = (float)src[1] * FIX_TO_FLOAT, z = (float)src[2] * FIX_TO_FLOAT;
+	float len2 = x * x + (y * y + z * z);
+	float out[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+	if(len2 > 0.0f)
+	{
+		float r = RsqrtEstimate(len2);
+		float inv = r * 1.5f + (((len2 * r) * r) * r) * -0.5f;
+		out[0] = x * inv;
+		out[1] = y * inv;
+		out[2] = z * inv;
+		out[3] = len2 * inv;
+	}
+	uint32_t res[4];
+	for(int i = 0; i < 4; i++)
+		res[i] = SnapFix(out[i] * 65536.0f);
+	memcpy(dst, res, sizeof res);
+	return 0;
+}
+
+// vector times 16.16 scalar: dst[i] = (s * src[i]) >> 16 through 64 bits
+static int Opcode_VecScale(OpenBGI_t* o, Thread_t* t) // 5E (1.636 on): dst, src, s →
+{
+	int32_t s = (int32_t)Thread_Pop(t);
+	const int32_t* src = (const int32_t*)PopPtr(o, t);
+	int32_t* dst = (int32_t*)PopPtr(o, t);
+	int32_t r[4];
+	for(int i = 0; i < 4; i++)
+		r[i] = (int32_t)(((int64_t)s * (int64_t)src[i]) >> 16);
+	memcpy(dst, r, sizeof r);
+	return 0;
+}
+
+// vector divided by a 16.16 scalar: dst[i] = src[i] / s as in "57"; a zero scalar clears the vector
+static int Opcode_VecDivScalar(OpenBGI_t* o, Thread_t* t) // 5F (1.636 on): dst, src, s →
+{
+	int32_t s = (int32_t)Thread_Pop(t);
+	const int32_t* src = (const int32_t*)PopPtr(o, t);
+	int32_t* dst = (int32_t*)PopPtr(o, t);
+	uint32_t r[4] = {0, 0, 0, 0};
+	if(s != 0)
+	{
+		float inv = RcpRefined((float)s * FIX_TO_FLOAT);
+		for(int i = 0; i < 4; i++)
+			r[i] = SnapFix(inv * ((float)src[i] * FIX_TO_FLOAT) * 65536.0f);
+	}
+	memcpy(dst, r, sizeof r);
+	return 0;
+}
+
 static int Opcode_Fixmul(OpenBGI_t* o, Thread_t* t) // 56: a, b → a * b >> 16
 {
 	int32_t b = (int32_t)Thread_Pop(t), a = (int32_t)Thread_Pop(t);
@@ -1551,6 +1743,25 @@ static int Opcode_WatchAdd(OpenBGI_t* o, Thread_t* t) // 75: addr, size, name �
 /* a system-modal yes / no question box with the script's text; `flag`
  * selects the default button (yes when non-zero, no otherwise).  Pushes 1
  * when "yes" was chosen. */
+/* font chooser (1.492 on): a, b → result.  The original gathers up to 128
+ * installed font names into a list and shows a selection dialog over the two
+ * script strings, pushing the dialog's result.  Without a host font list and
+ * dialog the port gives the "no selection" answer, 0, after taking both
+ * pointers (a bad one is a script error as in the original); it says so once. */
+static int Opcode_FontChoose(OpenBGI_t* o, Thread_t* t) // 7C (1.492 on): a, b → result
+{
+	static int said;
+	(void)PopPtr(o, t);
+	(void)PopPtr(o, t);
+	if(!said)
+	{
+		said = 1;
+		fprintf(stderr, "openbgi: the font chooser (7C) has no host dialog; answering 0 (no selection)\n");
+	}
+	Thread_Push(t, 0);
+	return 0;
+}
+
 static int Opcode_ConfirmBox(OpenBGI_t* o, Thread_t* t) // 78: text, flag → yes
 {
 	uint32_t flag = Thread_Pop(t);
@@ -1625,10 +1836,43 @@ static int Opcode_DebugDump(OpenBGI_t* o, Thread_t* t) // 7B: title, mem, size �
 /* one of the eighteen counters the 64-bit build keeps for its debugging
  * window (the game's dbgmngr._bp shows them): -1 for a number above 17.
  * OpenBGI keeps no such counters; they read 0. */
-static int Opcode_DebugCounter(OpenBGI_t* o, Thread_t* t) // 77: n → v
+static int Opcode_LerpRatio(OpenBGI_t* o, Thread_t* t) // 46 (1.678 on): start, end, num, den → r
 {
-	uint32_t n = Thread_Pop(t);
-	Thread_Push(t, n <= 17 ? 0u : 0xffffffffu);
+	uint32_t den = Thread_Pop(t), num = Thread_Pop(t), end = Thread_Pop(t), start = Thread_Pop(t);
+	float ratio = den == 0 ? 0.0f : (float)(int32_t)num / (float)(int32_t)den;
+	float c = ratio > 0.0f ? (ratio < 1.0f ? ratio : 1.0f) : 0.0f;
+	float v = ((float)(int32_t)end - (float)(int32_t)start) * c + (float)(int32_t)start;
+	Thread_Push(t, SnapFix(v * 65536.0f));
+	return 0;
+}
+
+/* 47 (FUN_1400ce580, the instruction 1.662 on hides under this number): the
+ * blend of "46" with all three operands in 16.16 - start, end, ratio (the
+ * ratio the top) */
+static int Opcode_LerpFix(OpenBGI_t* o, Thread_t* t) // 47 (1.678 on): start, end, ratio → r
+{
+	float ratio = (float)(int32_t)Thread_Pop(t) * FIX_TO_FLOAT;
+	float end = (float)(int32_t)Thread_Pop(t) * FIX_TO_FLOAT;
+	float start = (float)(int32_t)Thread_Pop(t) * FIX_TO_FLOAT;
+	float c = ratio > 0.0f ? (ratio < 1.0f ? ratio : 1.0f) : 0.0f;
+	float v = (end - start) * c + start;
+	Thread_Push(t, SnapFix(v * 65536.0f));
+	return 0;
+}
+
+// 73 (FUN_1400cd440): one value is popped and dropped
+static int Opcode_Pop(OpenBGI_t* o, Thread_t* t) // 73 (1.678 on): v →
+{
+	Thread_Pop(t);
+	return 0;
+}
+
+/* "77" (1.69/476 on): how many objects of one display family are live.
+ * Keeps 0 as fallback when no Gfx manager is attached yet. */
+static int Opcode_SceneCount(OpenBGI_t* o, Thread_t* t) // 77: family → count
+{
+	uint32_t id = Thread_Pop(t);
+	Thread_Push(t, o->gfx.gfx ? (uint32_t)Gfx_SceneCount(o->gfx.gfx, id) : (id <= 17 ? 0u : 0xffffffffu));
 	return 0;
 }
 
@@ -1898,6 +2142,9 @@ void Vm_OptableMainInit(OpenBGI_t* o)
 		{0x42, Opcode_Muldiv, GEN_FIRST, GEN_LAST},
 		{0x43, Opcode_Atan2, GEN_1_69_461, GEN_LAST},
 		{0x44, Opcode_VecLen, GEN_FIRST, GEN_LAST},
+		{0x45, Opcode_Rotate3, GEN_1_654, GEN_LAST},
+		{0x46, Opcode_LerpRatio, GEN_1_662, GEN_LAST},
+		{0x47, Opcode_LerpFix, GEN_1_662, GEN_LAST},
 		{0x47, Opcode_MuldivStore, GEN_1_69_476, GEN_1_529}, // in some builds of 1.69/480 .. 1.530 (1.662 on has another instruction under the number)
 		{0x48, Opcode_Sin, GEN_FIRST, GEN_LAST},
 		{0x49, Opcode_Cos, GEN_FIRST, GEN_LAST},
@@ -1906,7 +2153,16 @@ void Vm_OptableMainInit(OpenBGI_t* o)
 		{0x52, Opcode_Mul64, GEN_1_69_461, GEN_LAST},
 		{0x53, Opcode_Div64, GEN_1_69_461, GEN_LAST},
 		{0x54, Opcode_Mod64, GEN_1_69_461, GEN_LAST},
+		{0x55, Opcode_FixPow, GEN_1_644, GEN_LAST},
 		{0x56, Opcode_Fixmul, GEN_FIRST, GEN_LAST},
+		{0x57, Opcode_FixDiv, GEN_1_636, GEN_LAST},
+		{0x58, Opcode_VecAdd, GEN_1_636, GEN_LAST},
+		{0x59, Opcode_VecSub, GEN_1_636, GEN_LAST},
+		{0x5a, Opcode_VecFixMul, GEN_1_636, GEN_LAST},
+		{0x5b, Opcode_VecFixDiv, GEN_1_636, GEN_LAST},
+		{0x5d, Opcode_VecNorm, GEN_1_636, GEN_LAST},
+		{0x5e, Opcode_VecScale, GEN_1_636, GEN_LAST},
+		{0x5f, Opcode_VecDivScalar, GEN_1_636, GEN_LAST},
 		{0x60, Opcode_Memcpy, GEN_FIRST, GEN_LAST},
 		{0x61, Opcode_Memclr, GEN_FIRST, GEN_LAST},
 		{0x62, Opcode_Memset, GEN_FIRST, GEN_LAST},
@@ -1926,13 +2182,15 @@ void Vm_OptableMainInit(OpenBGI_t* o)
 		{0x6f, Opcode_Sprintf, GEN_FIRST, GEN_LAST},
 		{0x70, Opcode_Lalloc, GEN_FIRST, GEN_LAST},
 		{0x71, Opcode_Lfree, GEN_FIRST, GEN_LAST},
+		{0x73, Opcode_Pop, GEN_1_667, GEN_LAST},
 		{0x74, Opcode_WatchMode, GEN_FIRST, GEN_LAST},
 		{0x75, Opcode_WatchAdd, GEN_FIRST, GEN_LAST},
 		{0x78, Opcode_ConfirmBox, GEN_FIRST, GEN_LAST},
 		{0x79, Opcode_DebugMsg, GEN_FIRST, GEN_LAST},
 		{0x7a, Opcode_DebugNum, GEN_FIRST, GEN_LAST},
 		{0x7b, Opcode_DebugDump, GEN_FIRST, GEN_LAST},
-		{0x77, Opcode_DebugCounter, GEN_1_69_476, GEN_LAST},
+		{0x77, Opcode_SceneCount, GEN_1_69_476, GEN_LAST},
+		{0x7c, Opcode_FontChoose, GEN_1_69_484, GEN_LAST},
 		{0x7d, Opcode_DebugText, GEN_FIRST, GEN_LAST},
 		{0x7e, Opcode_ClipboardSet, GEN_1_69_461, GEN_LAST},
 		{0x7f, Opcode_Nop, GEN_FIRST, GEN_1_662}, // a build-dependent debugging hook before 1.667

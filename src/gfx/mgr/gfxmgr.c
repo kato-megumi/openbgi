@@ -339,6 +339,31 @@ DispObj_t* Gfx_FindObject(Gfx_t* g, uint32_t h)
 	return Gfx_FindGroup(g, h);
 }
 
+/* "77": how many objects of one family are live, by the ids the
+ * original's scene controller numbers its tables with
+ * (docs/amachoco/specs/Master_Ops.md 0x77): 0 sprites, 1 filters,
+ * 2 effectors, 3 maps, 4 landscapes, 5 windows, 6 particle screens,
+ * 7 rain screens, 0x10 knobs, 0x11 groups; any other id answers -1.
+ * The port has no landscape objects (no instruction creates one), so
+ * their count stays 0. */
+int32_t Gfx_SceneCount(Gfx_t* g, uint32_t id)
+{
+	switch(id)
+	{
+	case 0: return g->spriteCount;
+	case 1: return g->filterCount;
+	case 2: return g->effectorCount;
+	case 3: return g->mapCount;
+	case 4: return 0;
+	case 5: return g->windowCount;
+	case 6: return g->particleCount;
+	case 7: return g->rainCount;
+	case 0x10: return g->knobCount;
+	case 0x11: return g->groupCount;
+	}
+	return -1;
+}
+
 // ---- creation and teardown of the manager set ----------------------------------------
 
 /* The graphics half of the engine's core set-up (Engine_CreateCore): the

@@ -176,6 +176,9 @@ DispObj_t* Gfx_FindRain(Gfx_t* g, uint32_t h);
 DispObj_t* Gfx_FindKnob(Gfx_t* g, uint32_t h);
 DispObj_t* Gfx_FindGroup(Gfx_t* g, uint32_t h);
 
+// the live count of one family ("77"), by the ids of Gfx_SceneCount; any other id -1
+int32_t Gfx_SceneCount(Gfx_t* g, uint32_t id);
+
 // ---- generic object operations (any handle, 0 = background) ----------------------
 int Gfx_ObjShow(OpenBGI_t* o, Gfx_t* g, uint32_t h, int on);         // "90 30"
 int Gfx_ObjSetEnabled(OpenBGI_t* o, Gfx_t* g, uint32_t h, int v);    // "90 31"

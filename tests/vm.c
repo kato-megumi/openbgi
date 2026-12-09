@@ -74,6 +74,7 @@
 #include "bgi/strutil.h"
 #include "bgi/input.h"
 #include "bgi/gfx/text.h"
+#include "bgi/gfx.h"
 #include "bgi/gfx/bmpops.h"
 #include "host/os.h"
 #include "bgi/version.h"
@@ -3133,6 +3134,52 @@ static void TestProgramFile(OpenBGI_t* o)
 	CHECK(Compared(o, &a, 0x12345678u, 0x30) == 0); // another number there is not
 }
 
+/* "77": the live count of one family of display objects, by the ids the
+ * original's scene controller numbers its tables with.  Every family the
+ * ids name is asked once - two sprites, one filter, three effectors and
+ * one group are live, everything else none - and the ids that name no
+ * family answer -1.  (Landscapes, the one family no instruction of the
+ * port creates, can only ever count 0.) */
+static void TestSceneCounts(OpenBGI_t* o)
+{
+	Asm_t a;
+	Gfx_t* g = o->gfx.gfx;
+
+	printf("scene counts\n");
+	CHECK(Gfx_SpriteCreate(o, g) != 0); // two sprites
+	CHECK(Gfx_SpriteCreate(o, g) != 0);
+	CHECK(Gfx_FilterCreate(o, g) != 0); // one filter
+	CHECK(Gfx_EffectorCreate(o, g) != 0); // three effectors
+	CHECK(Gfx_EffectorCreate(o, g) != 0);
+	CHECK(Gfx_EffectorCreate(o, g) != 0);
+	CHECK(Gfx_GroupCreate(o, g) != 0); // one group
+
+	a.len = 0, PushI16(&a, 0), Op(&a, 0x77);
+	CHECK(Eval(o, &a) == 2);
+	a.len = 0, PushI16(&a, 1), Op(&a, 0x77);
+	CHECK(Eval(o, &a) == 1);
+	a.len = 0, PushI16(&a, 2), Op(&a, 0x77);
+	CHECK(Eval(o, &a) == 3);
+	a.len = 0, PushI16(&a, 3), Op(&a, 0x77);
+	CHECK(Eval(o, &a) == 0); // no map
+	a.len = 0, PushI16(&a, 4), Op(&a, 0x77);
+	CHECK(Eval(o, &a) == 0); // landscapes: none can exist
+	a.len = 0, PushI16(&a, 5), Op(&a, 0x77);
+	CHECK(Eval(o, &a) == 0); // no window
+	a.len = 0, PushI16(&a, 6), Op(&a, 0x77);
+	CHECK(Eval(o, &a) == 0); // no particle screen
+	a.len = 0, PushI16(&a, 7), Op(&a, 0x77);
+	CHECK(Eval(o, &a) == 0); // no rain screen
+	a.len = 0, PushI16(&a, 0x10), Op(&a, 0x77);
+	CHECK(Eval(o, &a) == 0); // no knob
+	a.len = 0, PushI16(&a, 0x11), Op(&a, 0x77);
+	CHECK(Eval(o, &a) == 1);
+	a.len = 0, PushI16(&a, 8), Op(&a, 0x77);
+	CHECK(Eval(o, &a) == 0xffffffffu); // ids 8 .. 0xf name no family
+	a.len = 0, PushI16(&a, 0x12), Op(&a, 0x77);
+	CHECK(Eval(o, &a) == 0xffffffffu); // nor does anything above 0x11
+}
+
 int main(void)
 {
 	OpenBGI_t* o = OpenBGI_New(OS_Host()); // the engine whose code the test runs
@@ -3159,6 +3206,18 @@ int main(void)
 	TestFiles(o);
 	TestLauncher(o);
 	TestProgramFile(o);
+	{
+		Thread_t* savedT = gT;
+		OpenBGI_t* og = OpenBGI_New(OS_Host());
+		CHECK(og != NULL && Engine_SelectProfile(og, "1.69/476"));
+		Vm_TablesInit(og);
+		gT = Thread_New(og, 0x100, 0x1000, 0x1000);
+		Gfx_Create(og, 0xffffffffu, 1);
+		TestSceneCounts(og);
+		Thread_Delete(og, gT);
+		OpenBGI_Delete(og);
+		gT = savedT;
+	}
 	Thread_Delete(o, gT);
 	OS_Shutdown();
 	if(gFails)
