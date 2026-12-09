@@ -239,6 +239,22 @@ static int Opcode_Snd_SeLoadEx(OpenBGI_t* o, Thread_t* t)
 	return 2;
 }
 
+/* A0 23 (1.529 on): slot, arc, name, fadeInMs, gain16 →
+ * "A0 21" whose playback rate is fixed at 2.0 (the vendor's
+ * FUN_00492390 stores the second float, +0x660, as the constant 2.0; its
+ * successor "A0 27" reads it from the script instead). */
+static int Opcode_Snd_SeNewLoad(OpenBGI_t* o, Thread_t* t)
+{
+	int32_t gain16 = (int32_t)Thread_Pop(t);
+	int fadeInMs = (int)Thread_Pop(t);
+	const char* name = (const char*)PopPtr(o, t);
+	const char* arc = (const char*)PopPtr(o, t);
+	int slot = (int)Thread_Pop(t);
+	CheckSeSlot(o, slot, t);
+	Thread_SetWait(o, t, WaitSeLoad_New(o, t, slot, arc, name, fadeInMs, gain16 / 65536.0, 2.0));
+	return 2;
+}
+
 /* A0 27 (1.547 on): slot, arc, name, fadeInMs, gain16, rate16 →
  * "A0 21" with a 16.16 playback rate: the effect plays that many times as
  * fast at the same pitch (the scripts' voice speed; the library stretches
@@ -402,6 +418,7 @@ void Vm_OptableA0Init(OpenBGI_t* o)
 		{0x20, Opcode_Snd_SeLoad, GEN_FIRST, GEN_LAST},
 		{0x21, Opcode_Snd_SeLoadEx, GEN_FIRST, GEN_LAST},
 		{0x22, Opcode_Snd_SeUnload, GEN_FIRST, GEN_LAST},
+		{0x23, Opcode_Snd_SeNewLoad, GEN_1_494, GEN_LAST},
 		{0x24, Opcode_Snd_SePlay, GEN_FIRST, GEN_LAST},
 		{0x25, Opcode_Snd_SeStop, GEN_FIRST, GEN_LAST},
 		{0x26, Opcode_Snd_SeFadeOut, GEN_FIRST, GEN_LAST},

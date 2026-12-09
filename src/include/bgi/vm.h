@@ -478,6 +478,7 @@ void Vm_Optable92Init(OpenBGI_t* o);
 void Vm_OptableA0Init(OpenBGI_t* o);
 void Vm_OptableB0Init(OpenBGI_t* o);
 void Vm_OptableC0Init(OpenBGI_t* o);
+void Vm_OptableE0Init(OpenBGI_t* o); // "E0 xx", 1.588 on (ops_ext3.c)
 void Vm_OptableObgiInit(OpenBGI_t* o);             // ops_obgi.c: the OpenBGI extensions
 
 // the combined base instructions of 1.667 and 1.685 (ops_super.c), registered in the main table

@@ -25,6 +25,8 @@
 #include "bgi/gfx/screens.h"
 #include "bgi/gfx/bmpops.h"
 #include "bgi/core.h"
+#include <math.h>
+#include <string.h>
 
 // raise a script error with a printf-formatted message; never returns
 #define EXT_ERROR(o, t, ...)        \
@@ -88,6 +90,34 @@ static int Opcode_Ext1_PtclSetDraw(OpenBGI_t* o, Thread_t* t) // C0 05: handle, 
 	effect = (int)CheckEffectMode(o, (uint32_t)effect, t);
 	if(!Gfx_ParticleSetDraw(o, o->gfx.gfx, h, x, y, effect, level, prio))
 		ScriptError(o, MSG_BAD_PTCL_HANDLE, t);
+	return 0;
+}
+
+/* 1.599 on (FUN_00480F90 -> FUN_00448560 -> FUN_00429940): rebuild the
+ * screen's pattern-frame table: `layerCount` layers, each with the two
+ * per-layer words of `priorities0` / `priorities1` (FUN_00429E80 packs the
+ * first word against the screen height, checking the running total
+ * against 0xFFFF; the count lands at screen+0x148, the 0x18-byte slots at
+ * +0x14C, the cumulative offsets at +0x150 and the words at +0x154 /
+ * +0x158).  The draw path that reads that table does not exist here, so
+ * it is not stored: the handle and the layer count are validated and the
+ * call logged (the flat branch's absent-path answer).  The vendor's count
+ * rule is FUN_00429E80's `id - 1 <= 15` unsigned (1 .. 16 layers); the
+ * "invalid layer count" error is raised outside it - this tree's closest
+ * message names a bad layer. */
+static int Opcode_Ext1_PtclSetLayers(OpenBGI_t* o, Thread_t* t) // C0 06 (1.599 on): handle, layerCount, &priorities0, &priorities1 →
+{
+	const uint32_t* priorities1 = (const uint32_t*)PopPtr(o, t);
+	const uint32_t* priorities0 = (const uint32_t*)PopPtr(o, t);
+	uint32_t layerCount = Thread_Pop(t);
+	uint32_t h = Thread_Pop(t);
+	(void)priorities0;
+	(void)priorities1;
+	if(!Gfx_FindParticle(o->gfx.gfx, h))
+		ScriptError(o, MSG_BAD_PTCL_HANDLE, t);
+	if(layerCount - 1 > 15)
+		EXT_ERROR(o, t, MSG_BAD_LAYER, layerCount);
+	Dbg_Log(o, "C0 06: %u layers of screen %u (table not stored)", (unsigned)layerCount, (unsigned)h);
 	return 0;
 }
 
@@ -467,6 +497,285 @@ static int Opcode_Ext1_PtclParamB(OpenBGI_t* o, Thread_t* t) // C0 2D: pattern, 
 }
 
 // -------------------------------------------------------------------------
+// splines ("C0 C0" .. "C0 C3", 1.616 on)
+// -------------------------------------------------------------------------
+
+/* The keyframe splines the later title programs drive animations with
+ * (the vendor keeps a node {id, spline, extent cache, next} per spline
+ * and allocates one 0x2638-byte spline object each).  The spline holds up
+ * to 0x64 points of x, y and z, a base and an extent, and per axis the
+ * coefficient cache of the natural cubic spline FUN_0044AED0 solves (n,
+ * the points as doubles, the second derivatives m via the Thomas sweep
+ * with 4 on the diagonal and 1 off, the per-segment b and d).
+ *
+ * The oldest staged table that carries them is 1.614 (every staged
+ * engine 1.614 .. 1.678 has the four slots filled and 0xB0-0xB3
+ * empty), so the span starts at GEN_1_616; the survey's 1.535 birth
+ * has no binary to confirm it. */
+
+#define EXT1_SPLINE_POINTS 0x64 // FUN_0044B430 stops storing at 100 points
+
+typedef struct Ext1SplineCoeffs
+{                                    // one axis of FUN_0044AED0's cache
+	int n;                           // the segments (count - 1)
+	double p[EXT1_SPLINE_POINTS];    // the points as doubles
+	double m[EXT1_SPLINE_POINTS];    // the second derivatives (m[0] = m[n] = 0)
+	double beta[EXT1_SPLINE_POINTS]; // the sweep's divisors
+	double b[EXT1_SPLINE_POINTS];    // per segment
+	double d[EXT1_SPLINE_POINTS];    // per segment
+} Ext1SplineCoeffs_t;
+
+typedef struct Ext1Spline
+{
+	int32_t x[EXT1_SPLINE_POINTS], y[EXT1_SPLINE_POINTS], z[EXT1_SPLINE_POINTS];
+	int count;
+	int base;       // spline+0x2628
+	int extent;     // spline+0x262C
+	int haveCoeffs; // spline+0x2630
+	Ext1SplineCoeffs_t cx, cy, cz;
+} Ext1Spline_t;
+
+typedef struct Ext1SplineNode
+{
+	struct Ext1SplineNode* next;
+	uint32_t id; // the vendor's ids count up from 0 (DAT_00526B5C)
+	int extent;  // the node's +8 extent cache ("C0 C3" bounds `t` with it)
+	Ext1Spline_t spline;
+} Ext1SplineNode_t;
+
+static Ext1SplineNode_t* s_ext1Splines;
+static uint32_t s_ext1SplineCounter;
+
+// FUN_0044B400: drop the points and the evaluated state
+static void Ext1_SplineReset(Ext1Spline_t* s)
+{
+	s->count = 0;
+	s->base = 0;
+	s->extent = 0;
+	s->haveCoeffs = 0;
+}
+
+// FUN_0044B430: append one point (0, silently, once 0x64 are stored)
+static int Ext1_SplineAppend(Ext1Spline_t* s, int32_t x, int32_t y, int32_t z)
+{
+	if(s->count >= EXT1_SPLINE_POINTS)
+		return 0;
+	s->x[s->count] = x;
+	s->y[s->count] = y;
+	s->z[s->count] = z;
+	s->count++;
+	s->haveCoeffs = 0;
+	return 1;
+}
+
+// FUN_0044B4C0: seal the collection with the extent
+static void Ext1_SplineFinish(Ext1Spline_t* s, int extent)
+{
+	s->base = 0;
+	s->extent = extent;
+}
+
+/* FUN_0044AED0: the coefficients of one axis (the vendor's constants
+ * 3.0 at 0x514D10, 4.0 at 0x514D20 and 1.0 at 0x514CB8) */
+static void Ext1_SplineCoeffs(Ext1SplineCoeffs_t* c, const int32_t* pts, int count)
+{
+	int n = count - 1;
+	int i, j;
+	c->n = n;
+	for(i = 0; i <= n; i++)
+		c->p[i] = (double)pts[i];
+	c->m[0] = 0.0;
+	c->m[n] = 0.0;
+	c->beta[0] = 0.0;
+	for(i = 1; i < n; i++)
+	{
+		c->m[i] = (3.0 * (c->p[i - 1] - 2.0 * c->p[i] + c->p[i + 1]) - c->m[i - 1]) / (4.0 - c->beta[i - 1]);
+		c->beta[i] = 1.0 / (4.0 - c->beta[i - 1]);
+	}
+	for(j = n - 1; j >= 1; j--)
+		c->m[j] -= c->beta[j] * c->m[j + 1];
+	for(i = 0; i < n; i++)
+	{
+		c->d[i] = (c->m[i + 1] - c->m[i]) / 3.0;
+		c->b[i] = (c->p[i + 1] - c->p[i]) - c->m[i] - c->d[i];
+	}
+}
+
+// FUN_0044B130: evaluate one axis at u in [0, 1) (FUN_004E9950 is floor)
+static double Ext1_SplineEvalAxis(const Ext1SplineCoeffs_t* c, double u)
+{
+	double v = u * (double)c->n;
+	int s = (int)floor(v);
+	double f;
+	if(s < 0)
+		s = 0;
+	if(s > c->n - 1)
+		s = c->n - 1;
+	f = v - (double)s;
+	return ((c->d[s] * f + c->m[s]) * f + c->b[s]) * f + c->p[s];
+}
+
+/* FUN_0044B4E0 (+ FUN_0044B650): the point at `tt`; 0 when the spline has
+ * none (the vendor answers 0xFFFFFFFF then, `out` untouched).  Past the
+ * end the last point is answered, one point is it, two points lerp with
+ * the fraction of each delta truncated, more go through the spline. */
+static int Ext1_SplineEval(Ext1Spline_t* s, int32_t tt, int32_t out[3])
+{
+	double u;
+	out[0] = out[1] = out[2] = 0;
+	if(s->extent == 0 || s->count == 0)
+		return 0;
+	if((uint32_t)(s->base + s->extent) <= (uint32_t)tt)
+	{
+		out[0] = s->x[s->count - 1];
+		out[1] = s->y[s->count - 1];
+		out[2] = s->z[s->count - 1];
+		return 1;
+	}
+	u = (double)(tt - s->base) / (double)s->extent;
+	if(s->count == 1)
+	{
+		out[0] = s->x[0];
+		out[1] = s->y[0];
+		out[2] = s->z[0];
+		return 1;
+	}
+	if(s->count == 2)
+	{
+		out[0] = s->x[0] + (int32_t)((double)(s->x[1] - s->x[0]) * u);
+		out[1] = s->y[0] + (int32_t)((double)(s->y[1] - s->y[0]) * u);
+		out[2] = s->z[0] + (int32_t)((double)(s->z[1] - s->z[0]) * u);
+		return 1;
+	}
+	if(!s->haveCoeffs)
+	{
+		Ext1_SplineCoeffs(&s->cx, s->x, s->count);
+		Ext1_SplineCoeffs(&s->cy, s->y, s->count);
+		Ext1_SplineCoeffs(&s->cz, s->z, s->count);
+		s->haveCoeffs = 1;
+	}
+	out[0] = (int32_t)Ext1_SplineEvalAxis(&s->cx, u);
+	out[1] = (int32_t)Ext1_SplineEvalAxis(&s->cy, u);
+	out[2] = (int32_t)Ext1_SplineEvalAxis(&s->cz, u);
+	return 1;
+}
+
+/* 1.616 on (FUN_0049ECC0): make a spline and push its id (the ids count
+ * up from 0).  The vendor leaves its 0x2638-byte object uninitialized
+ * where this tree's calloc zeroes it - only what the vendor leaves to
+ * chance is fixed. */
+static int Opcode_Ext1_SplineCreate(OpenBGI_t* o, Thread_t* t) // C0 C0 (1.616 on): → id
+{
+	Ext1SplineNode_t* node;
+	(void)o;
+	node = (Ext1SplineNode_t*)BGI_Calloc(sizeof(Ext1SplineNode_t));
+	node->id = s_ext1SplineCounter++;
+	node->next = s_ext1Splines;
+	s_ext1Splines = node;
+	Thread_Push(t, node->id);
+	return 0;
+}
+
+/* 1.616 on (FUN_0049ED70): drop the spline `id`: 0 when it existed, 1
+ * when there is no such id. */
+static int Opcode_Ext1_SplineDelete(OpenBGI_t* o, Thread_t* t) // C0 C1 (1.616 on): id → gone
+{
+	uint32_t id = Thread_Pop(t);
+	Ext1SplineNode_t** link;
+	(void)o;
+	for(link = &s_ext1Splines; *link; link = &(*link)->next)
+	{
+		if((*link)->id == id)
+		{
+			Ext1SplineNode_t* dead = *link;
+			*link = dead->next;
+			BGI_Free(dead);
+			Thread_Push(t, 0);
+			return 0;
+		}
+	}
+	Thread_Push(t, 1);
+	return 0;
+}
+
+/* 1.616 on (FUN_004824D0 -> FUN_0049EDF0): refill the spline `id` from
+ * `points` - `count` points of four dwords each, of which the first three
+ * (x, y, z) are taken - and seal it with the extent.  Status codes: 2 a
+ * count under 2, 3 an extent under 2, 1 an unknown id, 0 ok.  The vendor
+ * reads all `count` stride-4 dwords but stores at most 0x64 points
+ * (FUN_0044B430 silently refuses the rest); the same here, and where the
+ * vendor would fault on a NULL pointer this tree skips the store. */
+static int Opcode_Ext1_SplineSetPoints(OpenBGI_t* o, Thread_t* t) // C0 C2 (1.616 on): id, count, &points, extent → status
+{
+	uint32_t extent = Thread_Pop(t);
+	const uint32_t* points = (const uint32_t*)PopPtr(o, t);
+	uint32_t count = Thread_Pop(t);
+	uint32_t id = Thread_Pop(t);
+	Ext1SplineNode_t* node;
+	uint32_t i;
+	if(count < 2)
+	{
+		Thread_Push(t, 2);
+		return 0;
+	}
+	if(extent < 2)
+	{
+		Thread_Push(t, 3);
+		return 0;
+	}
+	node = s_ext1Splines;
+	while(node && node->id != id)
+		node = node->next;
+	if(!node)
+	{
+		Thread_Push(t, 1);
+		return 0;
+	}
+	Ext1_SplineReset(&node->spline);
+	if(points)
+		for(i = 0; i < count; i++)
+			Ext1_SplineAppend(&node->spline, (int32_t)points[i * 4], (int32_t)points[i * 4 + 1], (int32_t)points[i * 4 + 2]);
+	Ext1_SplineFinish(&node->spline, (int)extent);
+	node->extent = (int)extent;
+	Thread_Push(t, 0);
+	return 0;
+}
+
+/* 1.616 on (FUN_00482520 -> FUN_0049EE70): the spline point at `t` into
+ * `out` (three dwords).  Status codes: 1 an unknown id, 4 a `t` at or
+ * past the extent (unsigned), -1 the spline has no points, 0 ok. */
+static int Opcode_Ext1_SplineGetPoint(OpenBGI_t* o, Thread_t* t) // C0 C3 (1.616 on): &out, id, t → status
+{
+	int32_t tt = (int32_t)Thread_Pop(t);
+	uint32_t id = Thread_Pop(t);
+	int32_t* out = (int32_t*)PopPtr(o, t);
+	Ext1SplineNode_t* node = s_ext1Splines;
+	int32_t point[3];
+	while(node && node->id != id)
+		node = node->next;
+	if(!node)
+	{
+		Thread_Push(t, 1);
+		return 0;
+	}
+	if((uint32_t)tt >= (uint32_t)node->extent)
+	{
+		Thread_Push(t, 4);
+		return 0;
+	}
+	if(!Ext1_SplineEval(&node->spline, tt, point))
+	{
+		Thread_Push(t, 0xFFFFFFFFu);
+		return 0;
+	}
+	out[0] = point[0];
+	out[1] = point[1];
+	out[2] = point[2];
+	Thread_Push(t, 0);
+	return 0;
+}
+
+// -------------------------------------------------------------------------
 // rain screens
 // -------------------------------------------------------------------------
 
@@ -698,6 +1007,7 @@ void Vm_OptableC0Init(OpenBGI_t* o)
 		{0x01, Opcode_Ext1_PtclDelete, GEN_FIRST, GEN_LAST},
 		{0x04, Opcode_Ext1_PtclShow, GEN_FIRST, GEN_LAST},
 		{0x05, Opcode_Ext1_PtclSetDraw, GEN_FIRST, GEN_LAST},
+		{0x06, Opcode_Ext1_PtclSetLayers, GEN_1_599, GEN_LAST},
 		{0x08, Opcode_Ext1_PtclRedraw, GEN_FIRST, GEN_LAST},
 		{0x09, Opcode_Ext1_PtclSetAuto, GEN_FIRST, GEN_LAST},
 		{0x0A, Opcode_Ext1_PtclSetRectLimit, GEN_FIRST, GEN_LAST},
@@ -738,6 +1048,10 @@ void Vm_OptableC0Init(OpenBGI_t* o)
 		{0x4E, Opcode_Ext1_RainSetDistance, GEN_FIRST, GEN_LAST},
 		{0x4F, Opcode_Ext1_EffectFps, GEN_FIRST, GEN_LAST},
 		{0xF0, Opcode_Ext1_LoadBwef, GEN_FIRST, GEN_LAST},
+		{0xC0, Opcode_Ext1_SplineCreate, GEN_1_535, GEN_LAST},
+		{0xC1, Opcode_Ext1_SplineDelete, GEN_1_535, GEN_LAST},
+		{0xC2, Opcode_Ext1_SplineSetPoints, GEN_1_535, GEN_LAST},
+		{0xC3, Opcode_Ext1_SplineGetPoint, GEN_1_535, GEN_LAST},
 	};
 	Vm_FillTable(o, o->vm.optableC0, OPFAM_C0, ops, BGI_COUNTOF(ops));
 }
