@@ -508,7 +508,7 @@ static int Gfx0_BlitMask(OpenBGI_t* o, Thread_t* t, int dst, int x, int y, int s
 		CheckAlpha(o, level, t);
 		if(!BmpOp_GetInfo(o, &g, gray))
 		{
-			switch(BmpOp_Blit(o, dst, x, y, src, 0x80, (int)level))
+			switch(BmpOp_Blit(o, dst, x, y, src, 0x01, 0x100 - (int)level)) // vendor (Sys0_Grp0.md §742): opacity-weighted source, not effect 0x80
 			{
 				case 1: GFX_ERROR(o, t, MSG_BMP_DST_NOT_EXIST, dst); break;
 				case 2: GFX_ERROR(o, t, MSG_BMP_SRC_NOT_EXIST, src); break;
