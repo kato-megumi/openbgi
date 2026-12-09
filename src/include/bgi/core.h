@@ -339,6 +339,13 @@ struct OpenBGI
 		// src/vm/ops_sys7f.c
 		Sys7fReg_t sys7fBlocks;  // "7F 80 .. 86": the memory blocks
 		Sys7fReg_t sys7fStrings; // "7F 88 .. 8B" (1.686: 87 .. 8A): the strings
+		// src/vm/ops_eval0.c
+		struct Eval0FldNode* eval0FldList; // "D0 00 ..": the field objects
+		uint32_t eval0FldCounter;          // the id the next field gets
+		struct Eval0SpcNode* eval0SpcList; // "D0 40 ..": the element spaces
+		uint32_t eval0SpcCounter;          // the id the next space gets
+		struct Eval0Job* eval0JobList;     // "D0 80 ..": the render jobs
+		uint32_t eval0JobCounter;          // the id the next job gets
 	} vm;
 
 	// what single instructions keep (src/vm/ops_*.c)
