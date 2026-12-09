@@ -12,7 +12,7 @@ For people who build, change, port or embed OpenBGI.
 | The engine | |
 |---|---|
 | [vm.md](vm.md) | The script machine: threads, scheduler, main loop, pointers, tracing |
-| [versions.md](versions.md), [opcodes.md](opcodes.md) | Engine builds, profiles, game detection; every opcode by version |
+| [versions.md](versions.md), [library.md](library.md), [opcodes.md](opcodes.md) | Engine builds, profiles, game detection; a surveyed library; every opcode by version |
 | [os_layer.md](os_layer.md) | Hosts and platform back ends |
 | [embedding.md](embedding.md) | The core as a library; writing a host; adding instructions |
 | [sound.md](sound.md), [input.md](input.md), [launcher.md](launcher.md) | Subsystems |
