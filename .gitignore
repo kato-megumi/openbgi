@@ -9,3 +9,4 @@ BGIError.txt
 internal/
 __pycache__/
 *.pyc
+tmp/

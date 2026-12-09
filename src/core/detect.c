@@ -696,6 +696,47 @@ EngineGen_t Detect_Opcodes(const DetectSet_t* s, const int* allowed, EngineGen_t
 	return pick;
 }
 
+// the first byte of an opcode-set family (0 for the main table); -1 when it has none
+static int FamilyByteOf(OpFamily_t fam)
+{
+	static const int kBytes[] = {0, 0x7f, 0x80, 0x81, 0x90, 0x91, 0x92, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, OBGI_BYTE};
+	size_t i;
+	for(i = 0; i < BGI_COUNTOF(kBytes); i++)
+		if(FamilyIndex(kBytes[i]) == fam)
+			return kBytes[i];
+	return -1;
+}
+
+/* BGI_DETECT_GAPS: the items behind a generation's `missing` count - the
+ * opcodes and argument forms the programs use that the build lacks - one
+ * line each, the same items FitGeneration counts */
+static void PrintGaps(const OpUse_t* u, EngineGen_t gen, FILE* out)
+{
+	int f, op, r;
+	for(f = 0; f < OPFAM_COUNT; f++)
+	{
+		const char* name;
+		int byte = f == OPFAM_MAIN ? 0 : FamilyByteOf((OpFamily_t)f);
+		if(f == OPFAM_OBGI || byte < 0)
+			continue;
+		name = f == OPFAM_MAIN ? "op" : Asm_FamilyName(byte);
+		for(op = 0; op < 256; op++)
+		{
+			int has = OpSet_Has((OpFamily_t)f, op, gen);
+			if(f == OPFAM_MAIN && (op >= 0x80 || op == 0x7f))
+				has = 0; // the family dispatchers are no instructions of their own
+			if(u->used[f][op] && !has)
+				fprintf(out, "  gap %-9s %s.0x%02x\n", kGenNames[gen], name, op);
+		}
+	}
+	for(r = 0; r < (int)BGI_COUNTOF(kArgRules); r++)
+		if(u->args[r] && gen < kArgRules[r].since)
+			fprintf(out, "  gap %-9s %s.0x%02x argument (needs %s)\n", kGenNames[gen],
+				Asm_FamilyName(kArgRules[r].fam), kArgRules[r].op, kGenNames[kArgRules[r].since]);
+	if(u->inlineJump && gen < GEN_1_667)
+		fprintf(out, "  gap %-9s op.0x15 inline jump target (needs 1.667)\n", kGenNames[gen]);
+}
+
 void Detect_Explain(const DetectSet_t* s, FILE* out)
 {
 	OpUse_t* u = (OpUse_t*)malloc(sizeof *u);
@@ -704,6 +745,24 @@ void Detect_Explain(const DetectSet_t* s, FILE* out)
 		return;
 	ProgramUse(s, u);
 	fprintf(out, "  %d programs, %d distinct opcodes, %d flows that do not decode\n", s->count, u->count, u->problems);
+	/* BGI_DETECT_OPS: the instruction set the flows found in the programs,
+	 * one "use <family> 0x<opcode>" line each - the reading the fits below
+	 * score, whatever the builds call "used" */
+	if(getenv("BGI_DETECT_OPS"))
+	{
+		int f, op;
+		for(f = 0; f < OPFAM_COUNT; f++)
+		{
+			const char* name;
+			int byte = f == OPFAM_MAIN ? 0 : FamilyByteOf((OpFamily_t)f);
+			if(f == OPFAM_OBGI || byte < 0)
+				continue;
+			name = f == OPFAM_MAIN ? "op" : Asm_FamilyName(byte);
+			for(op = 0; op < 256; op++)
+				if(u->used[f][op])
+					fprintf(out, "use %s 0x%02x\n", name, op);
+		}
+	}
 	for(g = 0; g < (int)BGI_COUNTOF(kArgRules); g++)
 		if(u->args[g])
 			fprintf(out, "  argument: %02X %02X given 0x%x needs %s\n", kArgRules[g].fam, kArgRules[g].op, (unsigned)kArgRules[g].lo,
@@ -713,6 +772,8 @@ void Detect_Explain(const DetectSet_t* s, FILE* out)
 		GenFit_t fit;
 		FitGeneration(u, (EngineGen_t)g, &fit);
 		fprintf(out, "  %-9s %4d missing  %4d unused\n", kGenNames[g], fit.missing, fit.extra);
+		if(fit.missing && getenv("BGI_DETECT_GAPS"))
+			PrintGaps(u, (EngineGen_t)g, out);
 	}
 	free(u);
 }
