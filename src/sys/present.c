@@ -130,12 +130,13 @@ int Window_BlitBitmap(OpenBGI_t* o, int x, int y, int bmp)
 	return 0;
 }
 
-/* What the window shows when it is uncovered (OpenBGI_Frame_t.expose), as
- * the original's WM_PAINT has it: nothing while presenting is disabled or
- * suspended, black while the engine is not up yet or a movie draws over
- * the window, else the picture. */
+/* A decoded movie draws directly into the window picture even when the
+ * script has disabled ordinary display updates. Its frames must still be
+ * exposed to hosts, which otherwise keep showing the previous scene. */
 int Present_Expose(OpenBGI_t* o)
 {
+	if(o->movie.moviePlaying && o->movie.movieFx)
+		return OPENBGI_EXPOSE_PICTURE;
 	if(!o->display.displayEnabled || !Present_IsAllowed(o))
 		return OPENBGI_EXPOSE_NONE;
 	return o->engine.engineUp && !o->movie.moviePlaying ? OPENBGI_EXPOSE_PICTURE : OPENBGI_EXPOSE_BLACK;
@@ -147,6 +148,7 @@ void Window_Repaint(OpenBGI_t* o)
 	if(!o->display.windowAlive)
 		return;
 	Gfx_PresentAllAt0(o, o->gfx.gfx);
+	MovieFx_Redraw(o);
 }
 
 // copy everything (rects NULL) or the dirty rectangles to the window's picture
@@ -157,6 +159,7 @@ static void Present_Blit(OpenBGI_t* o, int count, const Rect_t* rects)
 		if(!o->display.windowAlive)
 			return;
 		Gfx_Present(o, o->gfx.gfx, rects, count);
+		MovieFx_Redraw(o);
 	}
 	else
 	{

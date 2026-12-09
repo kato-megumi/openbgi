@@ -48,6 +48,26 @@ video; they fall back to still pictures.
 All answer 4 for a slot without a bitmap and 1 for one without a
 texture.
 
+## The one-movie player (`91 F8..FB`, 1.659 on)
+
+The original plays one movie at a time through Media Foundation. The
+movie is a loose file of the game directory or an entry of an archive
+(Aokana EXTRA1 plays `extra1_OP.mp4` of `data02xxx.arc`, an archive
+name the game registers itself); the instructions only start, ask and stop it.
+
+| Opcode | Arguments -> result | Does |
+|---|---|---|
+| `91 F8` | `arc, name, volume -> r` | Starts the movie over the whole picture at the volume (0 to 0x80, more counts as 0x80). 0 started, -3 for a null name. The script goes on; it polls `91 FA` and ends the movie with `91 F9` |
+| `91 F9` | `-> r` | Tears the movie down: 0, or -2 when there is none |
+| `91 FA` | `-> playing` | 1 while the movie plays, 0 once it has ended or when there is none |
+| `91 FB` | `volume -> r` | The volume of the movie: 0, or -2 when there is none |
+
+The host's decoder plays it as it plays `90 F0` (`Movie_PlayEntry`,
+`src/gfx/movie.c`): the engine reads the entry through the archive
+manager in chunks and hands them over, so nothing is extracted. A host
+without a decoder, or an entry that is not found, plays nothing: the
+movie is over at once.
+
 ## Related bitmap instructions (1.494 on)
 
 | Opcode | Arguments | Does |

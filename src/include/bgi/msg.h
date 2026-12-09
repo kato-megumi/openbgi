@@ -833,6 +833,26 @@ extern int gMsgEnglish; // src/core/error.c: --lang / BGI_LANG, English by defau
 #define MSG_BMP_INCOMPATIBLE_EN "Bitmap [ %d ] and bitmap [ %d ] are incompatible"
 #define MSG_BMP_INCOMPATIBLE MSG_SELECT(MSG_BMP_INCOMPATIBLE_JA, MSG_BMP_INCOMPATIBLE_EN)
 
+// 参照元に指定されたビットマップ [ %d ] は無効です ("92 1B")
+#define MSG_BLUR_SRC_INVALID_JA "\216Q\217\306\214\263\202\311\216w\222\350\202\263\202\352\202\275\203r\203b\203g\203}\203b\203v [ %d ] \202\315\226\263\214\370\202\305\202\267"
+#define MSG_BLUR_SRC_INVALID_EN "The bitmap [ %d ] specified as the reference is invalid"
+#define MSG_BLUR_SRC_INVALID MSG_SELECT(MSG_BLUR_SRC_INVALID_JA, MSG_BLUR_SRC_INVALID_EN)
+
+// 生成先に指定されたビットマップ [ %d ] は無効です ("92 1B")
+#define MSG_BLUR_DST_INVALID_JA "\220\266\220\254\220\346\202\311\216w\222\350\202\263\202\352\202\275\203r\203b\203g\203}\203b\203v [ %d ] \202\315\226\263\214\370\202\305\202\267"
+#define MSG_BLUR_DST_INVALID_EN "The bitmap [ %d ] specified as the destination to create is invalid"
+#define MSG_BLUR_DST_INVALID MSG_SELECT(MSG_BLUR_DST_INVALID_JA, MSG_BLUR_DST_INVALID_EN)
+
+// 無効な輪郭の幅 [ %d ] が指定されました ("92 1B")
+#define MSG_BLUR_BAD_RADIUS_JA "\226\263\214\370\202\310\227\326\212s\202\314\225\235 [ %d ] \202\252\216w\222\350\202\263\202\352\202\334\202\265\202\275"
+#define MSG_BLUR_BAD_RADIUS_EN "An invalid outline width [ %d ] was specified"
+#define MSG_BLUR_BAD_RADIUS MSG_SELECT(MSG_BLUR_BAD_RADIUS_JA, MSG_BLUR_BAD_RADIUS_EN)
+
+// ピクセルモード [ 0x%X ] はサポートされていません ("92 1B")
+#define MSG_PIXEL_MODE_UNSUPPORTED_JA "\203s\203N\203Z\203\213\203\202\201[\203h [ 0x%X ] \202\315\203T\203|\201[\203g\202\263\202\352\202\304\202\242\202\334\202\271\202\361"
+#define MSG_PIXEL_MODE_UNSUPPORTED_EN "The pixel mode [ 0x%X ] is not supported"
+#define MSG_PIXEL_MODE_UNSUPPORTED MSG_SELECT(MSG_PIXEL_MODE_UNSUPPORTED_JA, MSG_PIXEL_MODE_UNSUPPORTED_EN)
+
 // 無効な伸縮倍率 [ %d ] が指定されました
 #define MSG_BAD_SCALE_JA "\226\263\214\370\202\310\220L\217k\224{\227\246 [ %d ] \202\252\216w\222\350\202\263\202\352\202\334\202\265\202\275"
 #define MSG_BAD_SCALE_EN "An invalid scale factor [ %d ] was specified"

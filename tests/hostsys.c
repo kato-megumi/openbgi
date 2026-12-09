@@ -73,6 +73,7 @@
 #include "bgi/gfx.h"
 #include "bgi/display.h"
 #include "bgi/snd/wavemaster.h"
+#include "bgi/vm.h"
 #include "host/os.h"
 #include "host/os_common.h"
 
@@ -980,6 +981,9 @@ static void TestDecoder(void)
 	}
 	CHECK(Movie_Play(o, &len, "C:\\movies\\op.mpg", 8, 8, 16, 16) && len == 500);
 	CHECK(o->movie.movieFx && gDec.opened && gDec.w == 16 && gDec.h == 16 && gDec.audio);
+	// EX1 disables normal display updates while its decoded movie plays.
+	o->display.displayEnabled = 0;
+	CHECK(Present_Expose(o) == OPENBGI_EXPOSE_PICTURE);
 	CHECK(strcmp(gRec.log, "dopen(C:\\movies\\op.mpg,16,16,1);") == 0);
 	CHECK(gFile.opens == 1 && gFile.open == 1); // it stays open while the movie runs
 	// nothing decoded yet: the clock does not start and none of the sound is taken
@@ -992,6 +996,11 @@ static void TestDecoder(void)
 	// the first frame: shown, and the clock starts
 	gDec.hold = 0;
 	Movie_Tick(o);
+	CHECK(gDec.taken == 1 && Shown(o) == 0x101010u);
+	// A scene repaint between movie frames must not replace the held movie image.
+	Present_Full(o);
+	CHECK(gDec.taken == 1 && Shown(o) == 0x101010u);
+	Present_Dirty(o);
 	CHECK(gDec.taken == 1 && Shown(o) == 0x101010u);
 	// 50 ms: the sound mixed at full volume; frame 1 not due yet
 	gNow += 50;
@@ -1036,6 +1045,7 @@ static void TestDecoder(void)
 	CHECK(Drain(o, 1000, -1000, &k) == 2646 && k == 2205 && gDec.soundLeft == 0);
 	Movie_Tick(o);
 	CHECK(!o->movie.moviePlaying && !o->movie.movieFx && gDec.closed && !MovieFx_IsRunning(o) && o->snd.externalMix == NULL);
+	CHECK(Present_Expose(o) == OPENBGI_EXPOSE_NONE);
 	// the engine's sound goes on without it
 	gNow += 20;
 	OpenBGI_RunAudio(o);
@@ -1055,6 +1065,55 @@ static void TestDecoder(void)
 	CHECK(strcmp(gRec.log, "dopen(C:\\movies\\op.mpg,16,16,0);dclose;dopen(C:\\movies\\op.mpg,16,16,0);dclose;") == 0);
 	CHECK(gRec.badUser == 0);
 	Gfx_Destroy(o);
+	OpenBGI_Delete(o);
+}
+
+/* The EX1 polling loop advances only after 91 FA changes from one to zero. */
+static void TestMfPlayback(void)
+{
+	OpenBGI_Host_t host = Bare();
+	OpenBGI_t* o;
+	Thread_t* t;
+	printf("mf playback\n");
+	host.movieDecoder = &kDecoder;
+	o = New(&host);
+	CHECK(o != NULL);
+	if(!o)
+		return;
+	CHECK(Engine_SelectProfile(o, "1.685"));
+	Vm_TablesInit(o);
+	Display_InitSizeTable(o);
+	t = Thread_New(o, 0x100, 0x1000, 0x1000);
+	CHECK(t != NULL && t->valid);
+	if(!t)
+	{
+		OpenBGI_Delete(o);
+		return;
+	}
+	strcpy(o->files.baseDir, "C:\\movies\\");
+	strcpy((char*)t->data + 0x10, "op.mpg");
+	Thread_Push(t, 0);
+	Thread_Push(t, VM_TAG_DATA(o) | 0x10);
+	Thread_Push(t, 100);
+	o->vm.optable91[0xF8](o, t);
+	CHECK(Thread_Pop(t) == 0 && Movie_IsPlaying(o));
+	o->vm.optable91[0xFA](o, t);
+	CHECK(Thread_Pop(t) == 1);
+	Movie_Tick(o);
+	gNow += 400;
+	Movie_Tick(o);
+	o->vm.optable91[0xFA](o, t);
+	CHECK(Thread_Pop(t) == 0 && !Movie_IsPlaying(o));
+	Thread_Push(t, 0);
+	Thread_Push(t, VM_TAG_DATA(o) | 0x10);
+	Thread_Push(t, 100);
+	o->vm.optable91[0xF8](o, t);
+	CHECK(Thread_Pop(t) == 0 && Movie_IsPlaying(o));
+	o->vm.optable91[0xF9](o, t);
+	CHECK(Thread_Pop(t) == 0);
+	o->vm.optable91[0xFA](o, t);
+	CHECK(Thread_Pop(t) == 0 && !Movie_IsPlaying(o));
+	Thread_Delete(o, t);
 	OpenBGI_Delete(o);
 }
 
@@ -1376,6 +1435,7 @@ int main(void)
 	TestCd();
 	TestPlayer();
 	TestDecoder();
+	TestMfPlayback();
 	TestBoth();
 	TestPartial();
 	// every movie's file was closed again, and none before its decoder was

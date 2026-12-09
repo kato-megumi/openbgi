@@ -56,6 +56,10 @@ int Movie_Play(OpenBGI_t* o, int32_t* outLength, const char* path, int x, int y,
 int Movie_Stop(OpenBGI_t* o); // 1 when there was a graph to release
 int Movie_IsPlaying(OpenBGI_t* o);
 int Movie_SetVolume(OpenBGI_t* o, uint32_t v);   // 0 .. 0x80; 0 for anything above
+int32_t Movie_VolumeDb(uint32_t v);              // a volume 0 .. 0x80 (more counts as 0x80) in hundredths of a decibel
+/* "91 F8": play the entry `name` of the archive `arc` in the (x, y, w, h) rectangle at the volume `v` (0 .. 0x80),
+ * through the host's decoder; 1 when playback started, 0 when it cannot (no decoder, no such entry). */
+int Movie_PlayEntry(OpenBGI_t* o, const char* arc, const char* name, int x, int y, int w, int h, uint32_t v);
 void Movie_OnEvent(OpenBGI_t* o, int completed); // the player's WM_APP notification (OpenBGI_MovieEvent)
 void Movie_Tick(OpenBGI_t* o);                   // every pass: the decoded movie's frame, and its end
 
@@ -63,9 +67,11 @@ void Movie_Tick(OpenBGI_t* o);                   // every pass: the decoded movi
  * OpenBGI_MovieDecoder_t): used when the host's player cannot play the
  * file, or the host has none. */
 int MovieFx_Start(OpenBGI_t* o, const char* path, int x, int y, int w, int h, int32_t volume, int32_t* lengthMs);
+int MovieFx_StartEntry(OpenBGI_t* o, const char* arc, const char* name, int x, int y, int w, int h, int32_t volume, int32_t* lengthMs);
 void MovieFx_Stop(OpenBGI_t* o);
 int MovieFx_IsRunning(OpenBGI_t* o);
 void MovieFx_SetVolume(OpenBGI_t* o, int32_t volume);
+void MovieFx_Redraw(OpenBGI_t* o); // restore the held frame after a scene repaint
 int MovieFx_Tick(OpenBGI_t* o); // 1 while running, 0 when it just ended or nothing runs
 
 // ---- manager-wide operations --------------------------------------------

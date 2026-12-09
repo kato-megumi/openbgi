@@ -26,6 +26,8 @@
 #include "bgi/core.h"
 #include "bgi/display.h"
 #include "bgi/snd/wavemaster.h"
+#include "bgi/arcread.h"
+#include "bgi/file.h"
 #include "host/os.h"
 
 #include <stdio.h>
@@ -109,6 +111,66 @@ static void TestPlayer(OpenBGI_t* o, const char* clip)
 	MovieFx_Stop(o); // twice is fine
 }
 
+// the clip played out of an archive entry (91 F8): the engine feeds the decoder from the archive manager
+static void TestEntry(OpenBGI_t* o, const char* clip, const char* arcPath)
+{
+	int32_t length = -1;
+	uint32_t size = 0, got;
+	uint8_t* data;
+	uint8_t* image;
+	FILE* f;
+	ArcWriteEntry_t e;
+	int ticks = 0;
+	uint32_t start;
+
+	f = fopen(clip, "rb");
+	CHECK(f != NULL);
+	if(!f)
+		return;
+	fseek(f, 0, SEEK_END);
+	got = (uint32_t)ftell(f);
+	fseek(f, 0, SEEK_SET);
+	data = (uint8_t*)malloc(got);
+	CHECK(fread(data, 1, got, f) == got);
+	fclose(f);
+	e.name = "clip.mpg";
+	e.data = data;
+	e.size = got;
+	image = ArcWrite_Build(&e, 1, 0, &size);
+	free(data);
+	CHECK(image != NULL);
+	f = fopen(arcPath, "wb");
+	CHECK(f && fwrite(image, 1, size, f) == size);
+	if(f)
+		fclose(f);
+	free(image);
+
+	o->files.arcMgr = FileSet_New();
+	CHECK(!MovieFx_StartEntry(o, arcPath, "no_such.mpg", 0, 0, 160, 120, 0, &length)); // no such entry
+	CHECK(!MovieFx_StartEntry(o, "bgi_no_such_archive.arc", "clip.mpg", 0, 0, 160, 120, 0, &length));
+	CHECK(!MovieFx_StartEntry(o, arcPath, "clip.mpg", 0, 0, 0, 120, 0, &length)); // an empty rectangle
+	CHECK(!MovieFx_IsRunning(o));
+	CHECK(MovieFx_StartEntry(o, arcPath, "CLIP.MPG", 0, 0, 160, 120, -1000, &length)); // (names are case-insensitive)
+	CHECK(MovieFx_IsRunning(o));
+	CHECK(length >= 1800 && length <= 2300);
+	MovieFx_SetVolume(o, 0);
+	start = OS_TicksMs();
+	while(MovieFx_Tick(o))
+	{
+		ticks++;
+		OS_SleepMs(5);
+		OpenBGI_RunAudio(o);
+		if(OS_TicksMs() - start > 15000)
+			break;
+	}
+	CHECK(!MovieFx_IsRunning(o));
+	CHECK(OS_TicksMs() - start >= 1500);
+	CHECK(ticks > 50);
+	MovieFx_Stop(o);
+	FileSet_Delete(o, o->files.arcMgr);
+	o->files.arcMgr = NULL;
+}
+
 int main(void)
 {
 	const char* tmp = getenv("BGI_TEST_TMP");
@@ -140,6 +202,13 @@ int main(void)
 	Wm_Init(o); // the sound track goes through the mixer tap
 	printf("player\n");
 	TestPlayer(o, clip);
+	{
+		char arc[0x400];
+		snprintf(arc, sizeof arc, "%s/bgi_test_movie.arc", tmp ? tmp : ".");
+		printf("entry\n");
+		TestEntry(o, clip, arc);
+		remove(arc);
+	}
 	Wm_Shutdown(o);
 	remove(clip);
 	OS_Shutdown();

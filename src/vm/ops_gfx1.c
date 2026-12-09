@@ -26,12 +26,16 @@
 #include "bgi/msg.h"
 #include "bgi/panel.h"
 #include "bgi/gfx.h"
+#include "bgi/display.h"
 #include "bgi/gfx/dispobj.h"
 #include "bgi/gfx/gfxmgr.h"
 #include "bgi/gfx/bmpops.h"
 #include "bgi/gfx/bmpmgr.h"
 #include "bgi/gfx/text.h"
+#include "bgi/codec.h"
+#include "bgi/file.h"
 #include "bgi/core.h"
+#include <math.h>
 
 // raise a script error with a formatted message; never returns
 #define GFX_ERROR(o, t, ...)        \
@@ -193,6 +197,101 @@ static int Opcode_Gfx1_FontPreopen(OpenBGI_t* o, Thread_t* t)
 		case 0x80000003u: GFX_ERROR(o, t, MSG_BAD_FONT_WIDTH, width); break;
 		default: break;
 	}
+	return 0;
+}
+
+/* 91 04 (1.659 on): slot, data, size, arc, name, mode → code
+ * DCProcRegisterBmp (aokana 0x1400e2b30): a picture held by the script,
+ * DSC-compressed or plain, registered into the bitmap manager the way
+ * "90 10" loads one.  The vendor decodes on a worker thread and its wait
+ * ends with the code at proc+0x38 pushed: 0 ok, 1 the data is no
+ * picture, 2 the manager refused the slot, -1 a decode that came out
+ * empty.  slot -1 registers nothing.  The engine here runs on one
+ * thread: the decode happens in place and the code goes to the script
+ * at once.  A non-null `name` files the DECODED image under (arc, name)
+ * in the loader's cache, as the original's two stores do (the always-on
+ * one when mode is set, the "90 03" one otherwise - the port has the
+ * one cache, and without "90 03" the call stores nothing).  The
+ * vendor's extractor also takes a CompressedBG beside the DSC cover. */
+static int Opcode_Gfx1_RegisterBmp(OpenBGI_t* o, Thread_t* t)
+{
+	int32_t mode = (int32_t)Thread_Pop(t);
+	const char* name = (const char*)PopPtr(o, t);
+	const char* arc = (const char*)PopPtr(o, t);
+	uint32_t size = Thread_Pop(t);
+	const void* data = PopPtr(o, t);
+	int32_t slot = (int32_t)Thread_Pop(t);
+	void* decoded = NULL;
+	const void* img;
+	uint32_t imgSize;
+	int code = 0;
+
+	(void)mode;
+	if(!data || size == 0)
+	{ // the worker's empty answer: nothing registered, nothing filed
+		Thread_Push(t, 0xFFFFFFFFu);
+		return 0;
+	}
+	img = data;
+	imgSize = size;
+	if(BGI_IsDsc(data))
+	{
+		decoded = BGI_Alloc(BGI_DscOutSize(data));
+		img = decoded;
+		imgSize = BGI_DscDecode(o, data, decoded);
+	}
+	else if(BGI_IsCbg(data))
+	{
+		decoded = BGI_Alloc(BGI_CbgOutSize(data));
+		img = decoded;
+		imgSize = BGI_CbgDecode(data, decoded) == 0 ? BGI_CbgOutSize(data) : 0;
+	}
+	if(imgSize == 0)
+	{
+		BGI_Free(decoded);
+		Thread_Push(t, 0xFFFFFFFFu);
+		return 0;
+	}
+	if(slot != -1)
+		code = BmpOp_PutRaw(o, slot, img);
+	if(code == 0 && name)
+		Loader_CacheAdd(o, arc, name, img, imgSize);
+	BGI_Free(decoded);
+	Thread_Push(t, (uint32_t)code);
+	return 0;
+}
+
+/* 91 05 (1.669 on): bmp, x, y, prio → code
+ * The composed scene up to priority `prio` into the existing RGB32
+ * bitmap `bmp` (aokana 0x1400e2ac0): the vendor looks the slot up
+ * (none → 2, another mode than the plain 32-bit RGB → 1), clears the
+ * destination and draws every object of priority <= (prio << 16) |
+ * 0xFFFF at the camera (x, y).  The port's compositor takes the plain
+ * script priority (its own keys are prio << 20) and has no camera: the
+ * capture is at the origin, and x / y are taken and dropped. */
+static int Opcode_Gfx1_CaptureScene(OpenBGI_t* o, Thread_t* t)
+{
+	int prio = (int)Thread_Pop(t);
+	int y = (int)Thread_Pop(t);
+	int x = (int)Thread_Pop(t);
+	int bmp = (int)Thread_Pop(t);
+	Bmp_t info;
+
+	(void)x;
+	(void)y;
+	if(!BmpOp_GetInfo(o, &info, bmp))
+	{
+		Thread_Push(t, 2);
+		return 0;
+	}
+	if(info.mode != PM_RGB32)
+	{
+		Thread_Push(t, 1);
+		return 0;
+	}
+	BmpOp_Clear(o, bmp, 0);
+	Compositor_Snapshot(o, o->gfx.gfx->comp, &info, prio);
+	Thread_Push(t, 0);
 	return 0;
 }
 
@@ -675,6 +774,96 @@ static int Opcode_Gfx1_VideoTextureFrame(OpenBGI_t* o, Thread_t* t) // 91 F7: bm
 	}
 	*out = 0;
 	Thread_Push(t, 1);
+	return 0;
+}
+
+// -------------------------------------------------------------------------
+// 91 F8 .. 91 FB : the MF movie of the 1.659 line
+// -------------------------------------------------------------------------
+
+/* The original plays one movie at a time through its MF singleton
+ * (aokana DAT_140274290, the volume slot DAT_14027427c beside it): F8
+ * starts one, F9 tears the current one down, FA asks whether it is
+ * over, FB sets its volume.  The movie is read out of the archive and
+ * decoded by the host's decoder over the whole picture (Movie_PlayEntry);
+ * with no decoder, or no such entry, a start plays nothing and the movie
+ * it would have played is over the moment it starts.  The state below
+ * carries what the queries answer.  The store is process-lived, as the
+ * vendor's singleton is. */
+static struct
+{
+	int active; // a movie object exists (started, not torn down)
+	int volume; // 0 .. 0x80, the last volume FB (or the start) set
+} s_gfx1Movie;
+
+/* 91 F8 (1.659 on): arc, name, volume → code
+ * DCProcPlayMovieByMF (aokana 0x1400de1d0): the movie `name` of `arc`
+ * at `volume` (clamped to 0 .. 0x80).  A null name is the open error -3
+ * at once (and the previous movie, if any, keeps playing); otherwise the
+ * movie starts and the script goes on (it asks FA and ends it with F9):
+ * the wait's 0. */
+static int Opcode_Gfx1_MovieStartMF(OpenBGI_t* o, Thread_t* t)
+{
+	int32_t volume = (int32_t)Thread_Pop(t);
+	const char* name = (const char*)PopPtr(o, t);
+	const char* arc = (const char*)PopPtr(o, t);
+	int w = 0, h = 0;
+
+	if(!name)
+	{
+		Thread_Push(t, 0xFFFFFFFDu);
+		return 0;
+	}
+	volume = volume < 0 ? 0 : (volume > 0x80 ? 0x80 : volume);
+	s_gfx1Movie.volume = volume; // the slot the next movie takes its volume from
+	s_gfx1Movie.active = 1;      // a start while one plays stops it and starts the new one
+	Display_GetPictureSize(o, &w, &h);
+	Movie_PlayEntry(o, arc, name, 0, 0, w, h, (uint32_t)volume);
+	Thread_Push(t, 0);
+	return 0;
+}
+
+/* 91 F9 (1.659 on): → code
+ * Tear the current movie down (aokana 0x1400de180): 0, or -2 when
+ * there is none. */
+static int Opcode_Gfx1_MovieStopMF(OpenBGI_t* o, Thread_t* t)
+{
+	if(!s_gfx1Movie.active)
+	{
+		Thread_Push(t, 0xFFFFFFFEu);
+		return 0;
+	}
+	if(Movie_Stop(o))
+		Window_Repaint(o);
+	s_gfx1Movie.active = 0;
+	Thread_Push(t, 0);
+	return 0;
+}
+
+/* 91 FA (1.659 on): → playing
+ * EX1 polls this with the same loop as 90 F2: nonzero while the movie
+ * plays, zero after it ends, is stopped, or could not be opened. */
+static int Opcode_Gfx1_MovieIsPlayingMF(OpenBGI_t* o, Thread_t* t)
+{
+	Thread_Push(t, s_gfx1Movie.active && Movie_IsPlaying(o) ? 1u : 0u);
+	return 0;
+}
+
+/* 91 FB (1.659 on): volume → code
+ * The volume of the current movie (aokana 0x1400de0f0), clamped to
+ * 0 .. 0x80 as the original clamps it: 0, or -2 when there is none. */
+static int Opcode_Gfx1_MovieSetVolumeMF(OpenBGI_t* o, Thread_t* t)
+{
+	int32_t volume = (int32_t)Thread_Pop(t);
+
+	if(!s_gfx1Movie.active)
+	{
+		Thread_Push(t, 0xFFFFFFFEu);
+		return 0;
+	}
+	s_gfx1Movie.volume = volume < 0 ? 0 : (volume > 0x80 ? 0x80 : volume);
+	MovieFx_SetVolume(o, Movie_VolumeDb((uint32_t)s_gfx1Movie.volume));
+	Thread_Push(t, 0);
 	return 0;
 }
 
@@ -1390,6 +1579,543 @@ static int Opcode_Gfx1_SetKeyMap(OpenBGI_t* o, Thread_t* t) // 91 BF: no, action
 	return 0;
 }
 
+// 91 03, 0A, 0B, 0C : the engine switches of the amachoco-era builds
+// -------------------------------------------------------------------------
+
+/* the values 91 0A / 91 0B / 91 0C store (the original's plain globals
+ * DAT_0052CD04, DAT_0052CCE0, DAT_00526604, DAT_0052CD40); nothing in this
+ * tree reads them back */
+static uint32_t s_global526604, s_global52CD40;
+
+/* 91 03 (1.616 on): name1, name2, data, size → status
+ * Appends a record to the original's trace stream (DAT_0052F0D0).  That
+ * stream does not exist here: the append is logged through Dbg_Log and 0
+ * ("recorded") is pushed, as the main table's 0x7C-style absent-path
+ * answers do.  (Divergence: the original pushes -1 while the stream is
+ * closed, and nothing is recorded.) */
+static int Opcode_Gfx1_TraceLogAppend(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t size = Thread_Pop(t);
+	const char* data = (const char*)PopPtr(o, t);
+	const char* name2 = (const char*)PopPtr(o, t);
+	const char* name1 = (const char*)PopPtr(o, t);
+	(void)data;
+	Dbg_Log(o, "91 03: trace append [%s] [%s] %u bytes (stream closed)", name1, name2, (unsigned)size);
+	Thread_Push(t, 0);
+	return 0;
+}
+
+// 91 0B (1.616 on): v → ; a plain global store
+static int Opcode_Gfx1_SetGlobal526604(OpenBGI_t* o, Thread_t* t)
+{
+	(void)o;
+	s_global526604 = Thread_Pop(t);
+	return 0;
+}
+
+/* 91 0C (1.553 on): v → accepted
+ * The font rasteriser selector: a value below 2 (unsigned) is stored and 1
+ * pushed, anything else is rejected with 0. */
+static int Opcode_Gfx1_SetFontEngine(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t v = Thread_Pop(t);
+	(void)o;
+	if(v < 2)
+	{
+		s_global52CD40 = v;
+		Thread_Push(t, 1);
+	}
+	else
+		Thread_Push(t, 0);
+	return 0;
+}
+
+// -------------------------------------------------------------------------
+// 91 17 : the lens vector map
+// -------------------------------------------------------------------------
+
+/* 91 17 (1.573 on): slot, xc, yc, xe, ye, strength →
+ * Fill the vector map `slot` with a lens: with (ax, ay) the first pair
+ * popped below the strength and (cx, cy) the second, edge = the distance
+ * between the two points, denom = edge + strength (as an unsigned number),
+ * every pixel (col, row) gets
+ *   k = sin(sqrt((col - cx)^2 + (row - cy)^2) * pi/2 / denom)
+ *   dx = (int16)((int)(k * (col - cx) + ax - col) << 4)
+ *   dy = (int16)((ay - cy) << 4)
+ * (the conversions are the original's truncating ones).  Script errors: an
+ * empty slot, a bitmap that is not a non-empty vector map. */
+static int Opcode_Gfx1_VecLens(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t strength = Thread_Pop(t);
+	int cy = (int)Thread_Pop(t), cx = (int)Thread_Pop(t);
+	int ay = (int)Thread_Pop(t), ax = (int)Thread_Pop(t);
+	int slot = (int)Thread_Pop(t);
+	Bmp_t b;
+	double ex, ey, denom;
+	int col, row;
+	if(!BmpMgr_GetInfo(o->gfx.bmpMgr, &b, slot))
+		GFX_ERROR(o, t, MSG_BMP_DST_NOT_EXIST, slot);
+	if(b.mode != PM_VECTOR || (uint32_t)b.w == 0 || (uint32_t)b.h == 0)
+		GFX_ERROR(o, t, MSG_VEC_DST_NOT_VECTOR, slot);
+	ex = (double)(cx - ax);
+	ey = (double)(cy - ay);
+	denom = sqrt(ey * ey + ex * ex) + (double)strength;
+	for(row = 0; row < b.h; row++)
+	{
+		int16_t* p = (int16_t*)(b.pixels + (size_t)row * (size_t)b.pitch);
+		double dy = (double)(row - cy);
+		int16_t v = (int16_t)((uint32_t)(ay - cy) << 4);
+		for(col = 0; col < b.w; col++)
+		{
+			double dxs = (double)(col - cx);
+			double k = sin(sqrt(dxs * dxs + dy * dy) * 1.5707963267948966 / denom);
+			p[2 * col] = (int16_t)((uint32_t)BGI_Ftol(k * dxs + (double)(ax - col)) << 4);
+			p[2 * col + 1] = v;
+		}
+	}
+	return 0;
+}
+
+// -------------------------------------------------------------------------
+// 91 3D, 91 69 : object position read-out, effector level
+// -------------------------------------------------------------------------
+
+/* 91 3D (1.588 on): out, h →
+ * Write the object's draw position (x, y, two int32) to `out`; an unknown
+ * handle is a script error.  The handle is popped first. */
+static int Opcode_Gfx1_ObjGetDrawPos(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t h = Thread_Pop(t);
+	int32_t* out = (int32_t*)PopPtr(o, t);
+	DispObj_t* obj = Gfx_FindObject(o->gfx.gfx, h);
+	int32_t pos[2];
+	if(!obj)
+		ScriptError(o, MSG_BAD_OBJ_HANDLE, t);
+	DispObj_GetDrawPos(o, obj, pos);
+	out[0] = pos[0];
+	out[1] = pos[1];
+	return 0;
+}
+
+/* 91 69 (1.529 on): h, level, prio →
+ * Set an effector's level and priority; a visible effector repaints the
+ * screen and every one is re-sorted.  Script errors: a bad priority or level,
+ * an unknown handle. */
+static int Opcode_Gfx1_EffectorSetLevel(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t prio = Thread_Pop(t);
+	int level = (int)Thread_Pop(t);
+	uint32_t h = Thread_Pop(t);
+	DispObj_t* obj;
+	CheckPriority(o, prio, t);
+	CheckAlpha(o, (uint32_t)level, t);
+	obj = Gfx_FindEffector(o->gfx.gfx, h);
+	if(!obj)
+		ScriptError(o, MSG_BAD_EFFECTOR_HANDLE, t);
+	DispObj_SetLevel(o, obj, level);
+	DispObj_SetPriority(obj, prio);
+	if(DispObj_IsVisible(o, obj))
+		Compositor_InvalidateAll(o->gfx.gfx->comp);
+	Compositor_Resort(o, o->gfx.gfx->comp, obj);
+	return 0;
+}
+
+// -------------------------------------------------------------------------
+// 91 70 .. 91 7F : landscape objects
+// -------------------------------------------------------------------------
+
+/* The original's landscape (pillar scene) objects live in a table of 4
+ * handles 0xA1000000 | slot.  This tree has no landscape renderer, so the
+ * instructions keep the table, its handle checks, validators and the "map
+ * set" state, and never evaluate the map, part or layout blobs: the
+ * original's errors that depend on their contents (bad line / column /
+ * pillar / part, missing bitmap, silhouette) cannot arise here, and a map
+ * query answers with a zero word.  The original's messages for the
+ * landscape errors are not in the message table; they are raised in
+ * English. */
+#define LAND_TAG   0xA1000000u
+#define LAND_SLOTS 4
+
+typedef struct Landscape
+{
+	int inUse;
+	uint32_t create[6];
+	uint32_t param;
+	int mapSet;
+	uint32_t mapParam[2];
+	uint32_t effectMode, effectLevel, effectPriority;
+} Landscape_t;
+
+static Landscape_t s_landscapes[LAND_SLOTS];
+static int s_landscapeCount;
+
+static Landscape_t* Land_Find(OpenBGI_t* o, Thread_t* t, uint32_t h)
+{
+	if((h & 0xFF000000u) != LAND_TAG || (h & 0xFFFFFFu) >= LAND_SLOTS || !s_landscapes[h & 0xFFFFFFu].inUse)
+		ScriptError(o, "An invalid landscape handle was specified", t);
+	return &s_landscapes[h & 0xFFFFFFu];
+}
+
+static Landscape_t* Land_FindWithMap(OpenBGI_t* o, Thread_t* t, uint32_t h)
+{
+	Landscape_t* l = Land_Find(o, t, h);
+	if(!l->mapSet)
+		ScriptError(o, "The landscape map has not been set", t);
+	return l;
+}
+
+// 91 70 (1.529 on): p1 .. p6 → h ; the handle, or a script error when the 4 are in use
+static int Opcode_Gfx1_LandscapeCreate(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t p[6];
+	int i;
+	for(i = 0; i < 6; i++)
+		p[i] = Thread_Pop(t);
+	if(s_landscapeCount > LAND_SLOTS - 1)
+		ScriptError(o, "No more landscape objects can be created", t);
+	for(i = 0; i < LAND_SLOTS && s_landscapes[i].inUse; i++)
+		;
+	memset(&s_landscapes[i], 0, sizeof(Landscape_t));
+	s_landscapes[i].inUse = 1;
+	memcpy(s_landscapes[i].create, p, sizeof(p));
+	s_landscapeCount++;
+	Thread_Push(t, LAND_TAG | (uint32_t)i);
+	return 0;
+}
+
+static int Opcode_Gfx1_LandscapeDestroy(OpenBGI_t* o, Thread_t* t) // 91 71: h →
+{
+	Landscape_t* l = Land_Find(o, t, Thread_Pop(t));
+	l->inUse = 0;
+	s_landscapeCount--;
+	return 0;
+}
+
+/* 91 73: out, h, coord → 1
+ * Sample the map at `coord` into the 4 bytes at `out` (a zero word here);
+ * script errors: an unknown handle, no map set. */
+static int Opcode_Gfx1_LandscapeMapQuery(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t coord = Thread_Pop(t), h = Thread_Pop(t);
+	uint8_t* out = (uint8_t*)PopPtr(o, t);
+	(void)coord;
+	Land_FindWithMap(o, t, h);
+	memset(out, 0, 4);
+	Thread_Push(t, 1);
+	return 0;
+}
+
+static int Opcode_Gfx1_LandscapeSetParam(OpenBGI_t* o, Thread_t* t) // 91 74: h, v →
+{
+	uint32_t v = Thread_Pop(t);
+	Land_Find(o, t, Thread_Pop(t))->param = v;
+	return 0;
+}
+
+/* 91 75: h, p4, p5, mode, level, prio →
+ * The landscape's effect: priority, level (0 .. 256) and mode are
+ * validated first, then the handle. */
+static int Opcode_Gfx1_LandscapeSetEffect(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t prio = Thread_Pop(t), level = Thread_Pop(t), mode = Thread_Pop(t);
+	uint32_t p4 = Thread_Pop(t), p5 = Thread_Pop(t), h = Thread_Pop(t);
+	Landscape_t* l;
+	(void)p4;
+	(void)p5;
+	CheckPriority(o, prio, t);
+	CheckAlpha(o, level, t);
+	CheckEffectMode(o, mode, t);
+	l = Land_Find(o, t, h);
+	l->effectMode = mode;
+	l->effectLevel = level;
+	l->effectPriority = prio;
+	return 0;
+}
+
+// 91 76: h, a, b, c, d, e → ; the layout (only the handle is checked)
+static int Opcode_Gfx1_LandscapeSetLayout(OpenBGI_t* o, Thread_t* t)
+{
+	int i;
+	for(i = 0; i < 5; i++)
+		Thread_Pop(t);
+	Land_Find(o, t, Thread_Pop(t));
+	return 0;
+}
+
+// 91 78: h, v6, v5, params, v3, v2, config → ; build a part from two blobs (only the handle is checked)
+static int Opcode_Gfx1_LandscapeBuildPart(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t h;
+	(void)PopPtr(o, t);
+	Thread_Pop(t);
+	Thread_Pop(t);
+	(void)PopPtr(o, t);
+	Thread_Pop(t);
+	Thread_Pop(t);
+	h = Thread_Pop(t);
+	Land_Find(o, t, h);
+	return 0;
+}
+
+// 91 79: h, v3, v2, map → ; load the map (it is only recorded as set)
+static int Opcode_Gfx1_LandscapeMapLoad(OpenBGI_t* o, Thread_t* t)
+{
+	Landscape_t* l;
+	uint32_t v2, v3, h;
+	(void)PopPtr(o, t);
+	v2 = Thread_Pop(t);
+	v3 = Thread_Pop(t);
+	h = Thread_Pop(t);
+	l = Land_Find(o, t, h);
+	l->mapSet = 1;
+	l->mapParam[0] = v2;
+	l->mapParam[1] = v3;
+	return 0;
+}
+
+// 91 7A: h, v3, v2, buffer → ; map info (only the handle is checked)
+static int Opcode_Gfx1_LandscapeMapInfo(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t h;
+	(void)PopPtr(o, t);
+	Thread_Pop(t);
+	Thread_Pop(t);
+	h = Thread_Pop(t);
+	Land_Find(o, t, h);
+	return 0;
+}
+
+// 91 7B: h, count, pairs, v3, v2, level → ; floor cells (level validated, then the handle)
+static int Opcode_Gfx1_LandscapeSetFloorCells(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t level = Thread_Pop(t);
+	uint32_t h;
+	Thread_Pop(t);
+	Thread_Pop(t);
+	(void)PopPtr(o, t);
+	Thread_Pop(t);
+	h = Thread_Pop(t);
+	CheckAlpha(o, level, t);
+	Land_Find(o, t, h);
+	return 0;
+}
+
+// 91 7C: h, src, dst → ; copy a part image (only the handle is checked)
+static int Opcode_Gfx1_LandscapeTransferPart(OpenBGI_t* o, Thread_t* t)
+{
+	Thread_Pop(t);
+	Thread_Pop(t);
+	Land_Find(o, t, Thread_Pop(t));
+	return 0;
+}
+
+// 91 7D: h, pillar, line, column → ; set a pillar cell (only the handle is checked)
+static int Opcode_Gfx1_LandscapeSetPillarCell(OpenBGI_t* o, Thread_t* t)
+{
+	Thread_Pop(t);
+	Thread_Pop(t);
+	Thread_Pop(t);
+	Land_Find(o, t, Thread_Pop(t));
+	return 0;
+}
+
+/* 91 7E (1.547 on): out, h, v2, v1 → 1
+ * Scan the map into the 4 bytes at `out` (a zero word here); script errors:
+ * an unknown handle, no map set. */
+static int Opcode_Gfx1_LandscapeMapScan(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t h;
+	uint8_t* out;
+	Thread_Pop(t);
+	Thread_Pop(t);
+	h = Thread_Pop(t);
+	out = (uint8_t*)PopPtr(o, t);
+	Land_FindWithMap(o, t, h);
+	memset(out, 0, 4);
+	Thread_Push(t, 1);
+	return 0;
+}
+
+/* 91 7F (1.547 on): value, h, v2, v1 → 1
+ * Write a map cell (not stored here); script errors: an unknown handle, no
+ * map set. */
+static int Opcode_Gfx1_LandscapeMapWrite(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t h;
+	Thread_Pop(t);
+	Thread_Pop(t);
+	h = Thread_Pop(t);
+	Thread_Pop(t);
+	Land_FindWithMap(o, t, h);
+	Thread_Push(t, 1);
+	return 0;
+}
+
+// -------------------------------------------------------------------------
+// 91 BB : the button panel's cell values
+// -------------------------------------------------------------------------
+
+/* 91 BB (1.529 on): id, col, row, value → status
+ * Set the enabled value of the button at (group col, index row) of the panel
+ * `id` and of its hit object, and mark the panel dirty.  Pushes 0 done, 1 no
+ * panel with that id, 2 the group is out of range, 3 the index is out of
+ * range, 4 the panel is not running.  A button that is not drawn is left
+ * alone (status 0). */
+static int Opcode_Gfx1_GridCellSetValue(OpenBGI_t* o, Thread_t* t)
+{
+	int32_t value = (int32_t)Thread_Pop(t), row = (int32_t)Thread_Pop(t), col = (int32_t)Thread_Pop(t);
+	uint32_t id = Thread_Pop(t);
+	ObjProc_t* proc = SubObj_Find(o, id);
+	ButtonPanel_t* p;
+	int i;
+	if(!proc || proc->kind != 0x80)
+	{
+		Thread_Push(t, 1);
+		return 0;
+	}
+	p = (ButtonPanel_t*)proc;
+	if(p->started != 1)
+	{
+		Thread_Push(t, 4);
+		return 0;
+	}
+	if(col < 0 || col >= p->groupCount)
+	{
+		Thread_Push(t, 2);
+		return 0;
+	}
+	if(row < 0 || row >= p->groups[col].count)
+	{
+		Thread_Push(t, 3);
+		return 0;
+	}
+	for(i = 0; i < p->total; i++)
+	{
+		PanelInfo_t* pi = &p->buttons[i];
+		if(pi->group != col || pi->index != row)
+			continue;
+		if(!pi->hasBitmap)
+			break;
+		if(pi->virt)
+			DispObj_SetEnabled(pi->virt, value);
+		pi->button->enabled = value;
+		ObjProc_MarkDirty(&p->p);
+		break;
+	}
+	Thread_Push(t, 0);
+	return 0;
+}
+
+// -------------------------------------------------------------------------
+// 91 BC / 91 BD : the extended icon panel of the 1.685 line
+// -------------------------------------------------------------------------
+
+/* The 1.685 line adds a kind-2 "DCIPIconEEx" panel (aokana 0x1400de630
+ * BC, 0x1400de540 BD): the vendor mints its id of the icon-panel
+ * counter and hangs it on the window; 91 BD configures and starts it
+ * from a cell / layer / point-array descriptor.  The port has no such
+ * panel class: what the script can still tell is the id registry and
+ * the lookup codes.  The ids are 0x40000000 on, disjoint from the
+ * SubObj ids (o->panel.procSerial).  The store is process-lived, as
+ * the vendor's counter and list are. */
+typedef struct Gfx1EEx
+{
+	uint32_t id;
+	uint32_t window;
+} Gfx1EEx_t;
+
+#define GFX1_EEX_MAX 64
+
+static Gfx1EEx_t s_gfx1EEx[GFX1_EEX_MAX];
+static uint32_t s_gfx1EExCount;
+
+static Gfx1EEx_t* Gfx1EExFind(uint32_t id)
+{
+	uint32_t i;
+	for(i = 0; i < s_gfx1EExCount; i++)
+		if(s_gfx1EEx[i].id == id)
+			return &s_gfx1EEx[i];
+	return NULL;
+}
+
+/* 91 BC (1.685 on): h → id
+ * A kind-2 EEx panel on window h (91 B8 with kind 1 is the sprite
+ * panel).  The vendor looks the window up first and aborts on an
+ * unknown handle; the port checks it the same way and mints an id of
+ * its registry (the last one again when the registry is full - the
+ * vendor's list never runs out). */
+static int Opcode_Gfx1_IconPanelEExCreate(OpenBGI_t* o, Thread_t* t)
+{
+	uint32_t h = Thread_Pop(t);
+	uint32_t id;
+
+	if(!Gfx_FindWindow(o->gfx.gfx, h))
+		ScriptError(o, MSG_BAD_WINDOW_HANDLE, t);
+	if(s_gfx1EExCount < GFX1_EEX_MAX)
+	{
+		id = 0x40000000u + s_gfx1EExCount;
+		s_gfx1EEx[s_gfx1EExCount].id = id;
+		s_gfx1EEx[s_gfx1EExCount].window = h;
+		s_gfx1EExCount++;
+	}
+	else
+		id = 0x40000000u + GFX1_EEX_MAX - 1u;
+	Thread_Push(t, id);
+	return 0;
+}
+
+/* 91 BD (1.685 on): id, cell, layer, count, points, v6 .. v11 → code
+ * Configure and start the EEx panel: the vendor walks its cell array
+ * (0x48-stride, flags bit 0x10000) for the cell, the layer table
+ * (0x20-stride), wants count >= 2, a palette of the shared pool and
+ * v10 >= 2, and hands the panel the four 16.16 points per entry.  The
+ * port has no panel to configure, so the answers are the ones its
+ * lookups give: 1 no proc with that id, 2 the cell index is out of
+ * range (the port's cell array is empty: every index is), 4 a panel
+ * that is no EEx (a 91 B8 sprite-panel id).  The vendor's 3 (a bad
+ * layer) comes after its cell lookup and its 5 / 8 (count, v10) after
+ * that: unreachable here, like the vendor's own 6 / 7; a dry palette
+ * pool would make the vendor read [RSP+0x60] for its code. */
+static int Opcode_Gfx1_IconPanelEExStart(OpenBGI_t* o, Thread_t* t)
+{
+	int32_t v11 = (int32_t)Thread_Pop(t);
+	int32_t v10 = (int32_t)Thread_Pop(t);
+	int32_t v9 = (int32_t)Thread_Pop(t);
+	int32_t v8 = (int32_t)Thread_Pop(t);
+	int32_t v7 = (int32_t)Thread_Pop(t);
+	int32_t v6 = (int32_t)Thread_Pop(t);
+	const uint32_t* points = (const uint32_t*)PopPtr(o, t);
+	int32_t count = (int32_t)Thread_Pop(t);
+	int32_t layer = (int32_t)Thread_Pop(t);
+	int32_t cell = (int32_t)Thread_Pop(t);
+	uint32_t id = Thread_Pop(t);
+	ObjProc_t* proc;
+
+	(void)points;
+	(void)count;
+	(void)layer;
+	(void)cell;
+	(void)v6;
+	(void)v7;
+	(void)v8;
+	(void)v9;
+	(void)v10;
+	(void)v11;
+	if(Gfx1EExFind(id))
+	{ // the panel exists; its cell array is empty, so no index is in it
+		Thread_Push(t, 2);
+		return 0;
+	}
+	proc = SubObj_Find(o, id);
+	if(!proc || proc->kind != 0x80)
+	{
+		Thread_Push(t, 1);
+		return 0;
+	}
+	Thread_Push(t, 4); // a panel, but no kind-2 EEx
+	return 0;
+}
+
 // -------------------------------------------------------------------------
 
 /* Fill o->vm.optable91 for the selected engine profile.  Each entry
@@ -1401,16 +2127,39 @@ void Vm_Optable91Init(OpenBGI_t* o)
 {
 	static const OpEntry_t ops[] = {
 		{0x00, Opcode_Gfx1_SetPresentAlways, GEN_1_644, GEN_LAST},
-		{0x0A, Opcode_Gfx1_SetPictureSwitch, GEN_1_678, GEN_LAST},
+		{0x0A, Opcode_Gfx1_SetPictureSwitch, GEN_1_636, GEN_LAST},
+		{0x69, Opcode_Gfx1_EffectorSetLevel, GEN_1_529, GEN_LAST},
+		{0x70, Opcode_Gfx1_LandscapeCreate, GEN_1_529, GEN_LAST},
+		{0x71, Opcode_Gfx1_LandscapeDestroy, GEN_1_529, GEN_LAST},
+		{0x73, Opcode_Gfx1_LandscapeMapQuery, GEN_1_529, GEN_LAST},
+		{0x74, Opcode_Gfx1_LandscapeSetParam, GEN_1_529, GEN_LAST},
+		{0x75, Opcode_Gfx1_LandscapeSetEffect, GEN_1_529, GEN_LAST},
+		{0x76, Opcode_Gfx1_LandscapeSetLayout, GEN_1_529, GEN_LAST},
+		{0x78, Opcode_Gfx1_LandscapeBuildPart, GEN_1_529, GEN_LAST},
+		{0x79, Opcode_Gfx1_LandscapeMapLoad, GEN_1_529, GEN_LAST},
+		{0x7A, Opcode_Gfx1_LandscapeMapInfo, GEN_1_529, GEN_LAST},
+		{0x7B, Opcode_Gfx1_LandscapeSetFloorCells, GEN_1_529, GEN_LAST},
+		{0x7C, Opcode_Gfx1_LandscapeTransferPart, GEN_1_529, GEN_LAST},
+		{0x7D, Opcode_Gfx1_LandscapeSetPillarCell, GEN_1_529, GEN_LAST},
+		{0x7E, Opcode_Gfx1_LandscapeMapScan, GEN_1_547, GEN_LAST},
+		{0x7F, Opcode_Gfx1_LandscapeMapWrite, GEN_1_547, GEN_LAST},
+		{0xBB, Opcode_Gfx1_GridCellSetValue, GEN_1_529, GEN_LAST},
 		{0x06, Opcode_Gfx1_SetGlobalOffset, GEN_1_610, GEN_LAST},
 		{0x55, Opcode_Gfx1_SpriteLinkMask, GEN_1_494, GEN_LAST},
 		{0x09, Opcode_Gfx1_SetSizeLimitSelect, GEN_1_644, GEN_LAST},
+		{0x03, Opcode_Gfx1_TraceLogAppend, GEN_1_616, GEN_LAST},
+		{0x0B, Opcode_Gfx1_SetGlobal526604, GEN_1_616, GEN_LAST},
+		{0x0C, Opcode_Gfx1_SetFontEngine, GEN_1_553, GEN_LAST},
 		{0x0D, Opcode_Gfx1_SetPropFontAdvance, GEN_1_535, GEN_LAST},
 		{0x0E, Opcode_Gfx1_SetFaceAdjust, GEN_1_521, GEN_LAST},
 		{0x0F, Opcode_Gfx1_FontPreopen, GEN_1_521, GEN_LAST},
+		{0x04, Opcode_Gfx1_RegisterBmp, GEN_1_678, GEN_LAST},
+		{0x05, Opcode_Gfx1_CaptureScene, GEN_1_678, GEN_LAST},
 		{0x10, Opcode_Gfx1_VecStretchRange, GEN_FIRST, GEN_LAST},
 		{0x11, Opcode_Gfx1_VecRandom, GEN_FIRST, GEN_LAST},
 		{0x12, Opcode_Gfx1_VecRipple, GEN_FIRST, GEN_LAST},
+		{0x17, Opcode_Gfx1_VecLens, GEN_1_573, GEN_LAST},
+		{0x3D, Opcode_Gfx1_ObjGetDrawPos, GEN_1_588, GEN_LAST},
 		{0x13, Opcode_Gfx1_VecPolar, GEN_FIRST, GEN_LAST},
 		{0x14, Opcode_Gfx1_VecBendAngle, GEN_FIRST, GEN_LAST},
 		{0x15, Opcode_Gfx1_VecBend, GEN_FIRST, GEN_LAST},
@@ -1444,6 +2193,10 @@ void Vm_Optable91Init(OpenBGI_t* o)
 		{0xF5, Opcode_Gfx1_VideoTextureSlotOp, GEN_1_69_461, GEN_LAST},
 		{0xF6, Opcode_Gfx1_VideoTextureSlotOp, GEN_1_69_461, GEN_LAST},
 		{0xF7, Opcode_Gfx1_VideoTextureFrame, GEN_1_69_476, GEN_LAST},
+		{0xF8, Opcode_Gfx1_MovieStartMF, GEN_1_678, GEN_LAST},
+		{0xF9, Opcode_Gfx1_MovieStopMF, GEN_1_678, GEN_LAST},
+		{0xFA, Opcode_Gfx1_MovieIsPlayingMF, GEN_1_678, GEN_LAST},
+		{0xFB, Opcode_Gfx1_MovieSetVolumeMF, GEN_1_678, GEN_LAST},
 		{0x40, Opcode_Gfx1_BgSetLayers, GEN_FIRST, GEN_LAST},
 		{0x41, Opcode_Gfx1_BglSelect, GEN_FIRST, GEN_LAST},
 		{0x42, Opcode_Gfx1_BglShow, GEN_FIRST, GEN_LAST},
@@ -1490,6 +2243,8 @@ void Vm_Optable91Init(OpenBGI_t* o)
 		{0x9D, Opcode_Gfx1_BmpDrawTextStyled, GEN_FIRST, GEN_LAST},
 		{0xB8, Opcode_Gfx1_SprPanelCreate, GEN_FIRST, GEN_LAST},
 		{0xBA, Opcode_Gfx1_SprPanelStart, GEN_FIRST, GEN_LAST},
+		{0xBC, Opcode_Gfx1_IconPanelEExCreate, GEN_1_685, GEN_LAST},
+		{0xBD, Opcode_Gfx1_IconPanelEExStart, GEN_1_685, GEN_LAST},
 		{0xBF, Opcode_Gfx1_SetKeyMap, GEN_FIRST, GEN_LAST},
 		{0xDB, Opcode_Gfx1_KnobDragHandle, GEN_1_588, GEN_LAST},
 	};

@@ -1240,6 +1240,10 @@ static void TestExpose(void)
 	o->movie.moviePlaying = 1;
 	Frame(o);
 	CHECK(gFrame.expose == OPENBGI_EXPOSE_BLACK);
+	o->movie.movieFx = 1; // the engine draws a decoded movie into the picture itself
+	Frame(o);
+	CHECK(gFrame.expose == OPENBGI_EXPOSE_PICTURE);
+	o->movie.movieFx = 0;
 	o->movie.moviePlaying = 0;
 	o->present.presentAllowed = 0;
 	Frame(o);

@@ -24,7 +24,10 @@
 #include "bgi/msg.h"
 #include "bgi/host.h"
 #include "bgi/fs.h"
+#include "bgi/file.h"
 #include "bgi/core.h"
+
+#include <stdio.h>
 
 // "90 F1" (and engine shutdown): release the graph, if any.  1 when there was one, else 0
 int Movie_Stop(OpenBGI_t* o)
@@ -128,23 +131,62 @@ int Movie_IsPlaying(OpenBGI_t* o)
 	return o->movie.moviePlaying && Host_MovieRunning(o);
 }
 
+/* the volume 0 .. 0x80 in hundredths of a decibel: 0 is silence (-10000), otherwise the attenuation
+ * -(12800 - 100 v) * 0.375 (a value above 0x80 counts as 0x80) */
+int32_t Movie_VolumeDb(uint32_t v)
+{
+	if(v == 0)
+		return -10000;
+	if(v > 0x80)
+		v = 0x80;
+	return (int32_t) - ((double)(int64_t)(0x3200 - (int32_t)(v * 100)) * 0.375000000009375); // the original's constant: 0.375 with rounding noise
+}
+
 /* "90 F3": the volume, 0 .. 0x80, for the running movie and the ones to
- * come; 0 is silence (-10000), otherwise the attenuation
- * -(12800 - 100 v) * 0.375 in hundredths of a decibel.  1 ok, 0 for a
- * value above 0x80 (nothing changes). */
+ * come.  1 ok, 0 for a value above 0x80 (nothing changes). */
 int Movie_SetVolume(OpenBGI_t* o, uint32_t v)
 {
 	int32_t vol;
 	if(v > 0x80)
 		return 0;
-	if(v == 0)
-		vol = -10000;
-	else
-		vol = (int32_t) - ((double)(int64_t)(0x3200 - (int32_t)(v * 100)) * 0.375000000009375); // the original's constant: 0.375 with rounding noise
+	vol = Movie_VolumeDb(v);
 	// the original applies it only when a graph exists; the host ignores the call without one
 	Host_MovieSetVolume(o, vol);
 	MovieFx_SetVolume(o, vol);
 	o->movie.movieVolume = vol;
+	return 1;
+}
+
+/* "91 F8": a game's movie, which only the host's decoder can play (the engine feeds it the file or the
+ * archive entry); it stops whatever runs first and takes its volume from the instruction, not from
+ * "90 F3".  Found as the loaders find a file: loose in the game directory, else in the archive `arc`
+ * of the game directory or of the alternative one.  `arc` may be NULL. */
+int Movie_PlayEntry(OpenBGI_t* o, const char* arc, const char* name, int x, int y, int w, int h, uint32_t v)
+{
+	char path[0x104];
+	int32_t length = 0, vol = Movie_VolumeDb(v);
+	int ok;
+	Movie_Stop(o);
+	PathJoin(path, o->files.baseDir, name);
+	ok = MovieFx_Start(o, path, x, y, w, h, vol, &length);
+	if(!ok && arc)
+	{
+		PathJoin(path, o->files.baseDir, arc);
+		ok = MovieFx_StartEntry(o, path, name, x, y, w, h, vol, &length);
+		if(!ok && DriveReady(o, o->files.altDir))
+		{
+			PathJoin(path, o->files.altDir, arc);
+			ok = MovieFx_StartEntry(o, path, name, x, y, w, h, vol, &length);
+		}
+	}
+	if(!ok)
+	{
+		fprintf(stderr, "openbgi: movie \"%s\" (archive \"%s\") cannot be played here\n", name, arc ? arc : "");
+		return 0;
+	}
+	o->movie.movieFx = 1;
+	o->movie.movieLoaded = 1;
+	o->movie.moviePlaying = 1;
 	return 1;
 }
 
