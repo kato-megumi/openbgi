@@ -2004,7 +2004,7 @@ void Vm_TablesInit(OpenBGI_t* o)
 	// the families of the later builds (docs/dev/versions.md): no handlers yet
 	Vm_Optable7FInit(o);
 	Vm_Optable81Init(o);
-	Vm_FillTable(o, o->vm.optableD0, OPFAM_D0, NULL, 0);
+	Vm_OptableD0Init(o);
 	Vm_OptableE0Init(o);
 	Vm_OptableObgiInit(o); // OpenBGI's own extensions
 }

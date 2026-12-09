@@ -423,6 +423,7 @@ void Engine_Shutdown(OpenBGI_t* o)
 	FileAcc_CloseAll(o); // the files "81 28" left open
 	DynMem_FreeAll(o);
 	Sys7f_FreeAll(o);
+	Eval0_FreeAll(o);
 	UserOp_Clear(o);
 	History_Reset(o, 0);
 	Ring_DeleteAll(o);

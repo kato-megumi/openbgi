@@ -463,6 +463,7 @@ typedef struct Sys7fReg
 } Sys7fReg_t;
 void Vm_Optable7FInit(OpenBGI_t* o); // fill o->vm.optable7F ("7F xx", 1.667 on)
 void Sys7f_FreeAll(OpenBGI_t* o);    // drop every block and string (reset and shutdown)
+void Eval0_FreeAll(OpenBGI_t* o);    // drop every field, space and job (reset and shutdown)
 
 // table initialisers, one per family (static data in the original); Vm_TablesInit calls them
 void Vm_OptableMainInit(OpenBGI_t* o);
@@ -478,6 +479,7 @@ void Vm_Optable92Init(OpenBGI_t* o);
 void Vm_OptableA0Init(OpenBGI_t* o);
 void Vm_OptableB0Init(OpenBGI_t* o);
 void Vm_OptableC0Init(OpenBGI_t* o);
+void Vm_OptableD0Init(OpenBGI_t* o); // "D0 xx", 1.535 on (ops_eval0.c)
 void Vm_OptableE0Init(OpenBGI_t* o); // "E0 xx", 1.588 on (ops_ext3.c)
 void Vm_OptableObgiInit(OpenBGI_t* o);             // ops_obgi.c: the OpenBGI extensions
 
