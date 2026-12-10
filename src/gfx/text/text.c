@@ -238,9 +238,8 @@ uint32_t Text_SetFunction(OpenBGI_t* o, uint32_t func, int32_t param)
  * placed glyphs (Text_PropGap), kept as its 16.16 reciprocal; six until a
  * program sets another.  1 ok, 0 for a negative value, and up to 1.640
  * for 0 as well (the originals up to 1.640.10 refuse it; 1.644.1 and the
- * later ones take it).  With 0 the engines
- * from 1.667 on (earlier ones were not read for it) place a glyph by the
- * font's own widths instead; here 0 leaves no gap. */
+ * later ones take it).  With 0 the later engines place glyphs by the
+ * font's own widths instead of adding a fixed gap. */
 int Text_SetScaleDivisor(OpenBGI_t* o, int32_t v)
 {
 	if(v < 0 || (v == 0 && o->engine.profile->gen < GEN_1_644))

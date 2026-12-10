@@ -203,6 +203,12 @@ OpenBGI_t* OpenBGI_New(const OpenBGI_Host_t* host)
  * was never stopped; the requests only with `requests`. */
 static void FreeRest(OpenBGI_t* o, int requests)
 {
+	FaceAdjust_t* adjust;
+	while((adjust = o->ops.faceAdjust) != NULL)
+	{
+		o->ops.faceAdjust = adjust->next;
+		BGI_Free(adjust);
+	}
 	Settings_Close(o);   // the settings over an engine that was not stopped
 	LoadFile_FreeCache(o); // the unpacked files kept for the run
 	Inframe_Free(o);     // a dialog in the frame when the engine was not stopped

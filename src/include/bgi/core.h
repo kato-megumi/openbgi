@@ -63,6 +63,13 @@
 #include "bgi/settings.h"
 #include "bgi/perf.h"
 
+typedef struct FaceAdjust
+{
+	char face[0x60];
+	int32_t sx, sy, dx, dy;
+	struct FaceAdjust* next;
+} FaceAdjust_t;
+
 struct OpenBGI
 {
 	/* the host's services (openbgi.h), from OpenBGI_New: the engine's own
@@ -367,7 +374,7 @@ struct OpenBGI
 		struct FaceAdjust* faceAdjust; // "91 0E": the list of corrections, one entry per face
 		int presentAlways;             // "91 00": present without a pending request (stored only)
 		int sizeLimitSelect;           // "91 09": which of two stored size limits applies (stored only)
-		int propFontAdvance;           // "91 0D": no half-width advance adjustment for variable-pitch faces (stored only)
+		int propFontAdvance;           // "91 0D": use natural width for variable-pitch faces
 		// src/vm/ops_ext1.c
 		int ptclAnimMode; // the mode "C0 1F" selected, read by "C0 18"
 	} ops;

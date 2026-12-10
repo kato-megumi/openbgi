@@ -205,6 +205,20 @@ Typeface_t* Typeface_Open(OpenBGI_t* o, const char* face, int height, int width,
 	return Wrap(o, NULL, FtFont_Open(Lib(o), utf, height, width, bold, italic));
 }
 
+Typeface_t* Typeface_OpenRaster(OpenBGI_t* o, const char* face, int height, int width, int bold, int italic)
+{
+	const OpenBGI_FontRenderer_t* r = o->host.fontRenderer;
+	char utf[0x200];
+	if(r)
+	{
+		if(o->ops.propFontAdvance && r->pitch && r->pitch(o->host.user, face) == 2)
+			width = 0;
+		return Wrap(o, r->open ? r->open(o->host.user, face, height, width, bold, italic) : NULL, NULL);
+	}
+	Sjis_ToUtf8(face, utf, sizeof utf, o->enc.textUtf8);
+	return Wrap(o, NULL, FtFont_OpenRaster(Lib(o), utf, height, width, bold, italic, o->ops.propFontAdvance != 0));
+}
+
 // FreeType has no DRAFT_QUALITY: the same face at size x size / 2
 Typeface_t* Typeface_OpenMono(OpenBGI_t* o, const char* face, int size, int bold)
 {
@@ -275,6 +289,17 @@ int Typeface_Advance(Typeface_t* t, const char* ch, int len)
 	if(t->native)
 		return r->advance ? r->advance(t->o->host.user, t->native, ch, len) : 0;
 	return FtFont_Advance(t->ft, CodePoint(t->o, ch, len));
+}
+
+int Typeface_Abc(Typeface_t* t, const char* ch, int len, float out[3])
+{
+	const OpenBGI_FontRenderer_t* r;
+	if(!t)
+		return 0;
+	r = t->o->host.fontRenderer;
+	if(t->native)
+		return r->abc ? r->abc(t->o->host.user, t->native, ch, len, out) : 0;
+	return FtFont_Abc(t->ft, CodePoint(t->o, ch, len), out);
 }
 
 // ---- smooth text --------------------------------------------------------------------
@@ -449,6 +474,16 @@ int Typefaces_Exists(OpenBGI_t* o, const char* face)
 		return 1;
 	known = HostFamily(o, face);
 	return known < 0 || (known & (OPENBGI_FONT_FOUND | OPENBGI_FONT_UNKNOWN)) != 0;
+}
+
+int Typefaces_Pitch(OpenBGI_t* o, const char* face)
+{
+	const OpenBGI_FontRenderer_t* r = o->host.fontRenderer;
+	char utf[0x200];
+	if(r)
+		return r->pitch ? r->pitch(o->host.user, face) : 0;
+	Sjis_ToUtf8(face, utf, sizeof utf, o->enc.textUtf8);
+	return FtFonts_Pitch(Lib(o), utf);
 }
 
 int Typefaces_Installed(OpenBGI_t* o, const char* face)

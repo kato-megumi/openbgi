@@ -1520,16 +1520,15 @@ static int Opcode_Ext0_FontEnumCharset(OpenBGI_t* o, Thread_t* t) // B0 C5 (1.65
 /* 1.547 on: 1 when a face of that name is installed for any of a list of
  * charsets (Shift-JIS then ANSI in 1.547; Shift-JIS, GB2312 and Big5 from
  * 1.653 on, for the Chinese editions), each tried with EnumFontFamiliesEx
- * in the original.  The found face's pitch (lfPitchAndFamily & 3: 0
- * default, 1 fixed, 2 variable) is written to `out`; the font back ends
- * here do not report it, so the default pitch goes there. */
+ * in the original. The found face's pitch is written to `out`: 0 default
+ * or unavailable, 1 fixed, 2 variable. */
 static int Opcode_Ext0_FontExistsEx(OpenBGI_t* o, Thread_t* t) // B0 C6 (1.547 on): out, face → f
 {
 	const char* face = (const char*)PopPtr(o, t);
 	int32_t* out = (int32_t*)PopPtr(o, t);
 	int found = Typefaces_Exists(o, face);
 	if(found)
-		*out = 0;
+		*out = Typefaces_Pitch(o, face);
 	Thread_Push(t, (uint32_t)found);
 	return 0;
 }

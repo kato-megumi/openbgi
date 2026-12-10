@@ -17,6 +17,7 @@
 #include "bgi/gfx/bmpops.h" // FontNames_Resolve
 #include "bgi/strutil.h"    // TextPutChar
 #include "bgi/core.h"
+#include <math.h>
 
 // ---- antialiasing parameters ("90 0D") ---------------------------------------------------------
 
@@ -118,6 +119,14 @@ static void FontRaster_AllocCells(FontRaster_t* f, int size, int capacity)
  * size bytes (rows dword aligned).  1 ok, 0 when no font can be had. */
 static int FontRaster_CreateFont(OpenBGI_t* o, FontRaster_t* f, const char* face, int size, int widthPct, int bold, int italic)
 {
+	const FaceAdjust_t* adjust;
+	int autoHeight = 0;
+	for(adjust = o->ops.faceAdjust; adjust; adjust = adjust->next)
+		if(strcmp(adjust->face, face) == 0)
+		{
+			autoHeight = !adjust->sx && !adjust->sy && !adjust->dx && !adjust->dy;
+			break;
+		}
 	f->glyphW = (size * widthPct) / 100;
 	// an italic font gets a DIB a quarter wider for the shear
 	f->renderW = italic ? (size * widthPct * 5) / 400 : f->glyphW;
@@ -125,7 +134,8 @@ static int FontRaster_CreateFont(OpenBGI_t* o, FontRaster_t* f, const char* face
 		f->renderW = f->cellW;
 	f->ssH = o->font.aaScale * size;
 	f->ssW = f->renderW * o->font.aaScale;
-	f->os = Typeface_Open(o, face, f->ssH, (o->font.aaScale * size * widthPct) / 200, bold, italic);
+	f->os = Typeface_OpenRaster(o, face, autoHeight ? -f->ssH : f->ssH,
+		autoHeight ? 0 : (o->font.aaScale * size * widthPct) / 200, bold, italic);
 	if(!f->os)
 		return 0;
 	f->ssPitch = (f->ssW + 3) & ~3; // DIB rows are dword aligned
@@ -310,6 +320,59 @@ int FontRaster_Advance(OpenBGI_t* o, FontRaster_t* f, int code)
 	len = TextPutChar(o, str, (uint32_t)code);
 	str[len] = 0;
 	return Typeface_Advance(f->os, str, len) / o->font.aaScale;
+}
+
+int FontRaster_Abc(OpenBGI_t* o, FontRaster_t* f, int code, float out[3])
+{
+	char str[8];
+	int len, i;
+	if(!f || !f->os)
+		return 0;
+	len = TextPutChar(o, str, (uint32_t)code);
+	str[len] = 0;
+	if(!Typeface_Abc(f->os, str, len, out))
+		return 0;
+	for(i = 0; i < 3; i++)
+		out[i] /= o->font.aaScale;
+	if(code == 0x20 || code == (o->enc.textUtf8 ? 0x3000 : 0x8140))
+	{
+		out[1] = (float)(int)(out[0] + out[1] + out[2]);
+		out[0] = out[2] = 0;
+	}
+	return 1;
+}
+
+/* The engine snaps near-integers before truncating the left bearing and
+ * taking the ceiling of the span. The last bearing is rounded separately. */
+static float Font_SnapInteger(float value)
+{
+	float low = floorf(value), fraction = value - low;
+	if(fraction <= 0.00006103515625f)
+		return low;
+	if(fraction >= 1.0f - 0.00006103515625f)
+		return low + 1.0f;
+	return value;
+}
+
+void FontRaster_LayoutMetrics(OpenBGI_t* o, FontRaster_t* f, int code, const Glyph_t* glyph, int* left, int* span, int* tail)
+{
+	float abc[3];
+	if(FontRaster_Abc(o, f, code, abc))
+	{
+		float end = abc[0] + abc[1];
+		*left = (int)Font_SnapInteger(abc[0]);
+		*span = (int)ceilf(Font_SnapInteger(end - (float)*left));
+		*tail = (int)(end - (float)(*left + *span) + abc[2] + 0.5f);
+	}
+	else
+	{
+		int advance = FontRaster_Advance(o, f, code);
+		*left = glyph->left;
+		*span = glyph->right - glyph->left + 1;
+		if(advance <= 0)
+			advance = glyph->right + 1;
+		*tail = advance - *left - *span;
+	}
 }
 
 // ---- FontCache ---------------------------------------------------------------------------------

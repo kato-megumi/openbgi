@@ -38,6 +38,7 @@ typedef struct OsFont
 	int w, h;       // its size (pixels)
 	int bpp;        // 8 (FontOpen) or 1 (FontOpenMono, or after FontRenderMono)
 	int pitch;      // bytes per DIB row
+	int yOffset;    // top rows skipped in character-height mode
 	HGDIOBJ oldBmp; // what the DC had before the DIB was selected
 } OsFont_t;
 
@@ -176,6 +177,37 @@ static int FontFaceExists(const char* face)
 	EnumFontFamiliesExW(dc, &lf, (FONTENUMPROCW)FaceExistsProc, (LPARAM)&found, 0);
 	ReleaseDC(NULL, dc);
 	return found;
+}
+
+
+typedef struct PitchQuery
+{
+	int pitch;
+} PitchQuery_t;
+
+static int CALLBACK PitchProc(const LOGFONTW* lf, const TEXTMETRICW* tm, DWORD type, LPARAM lp)
+{
+	PitchQuery_t* q = (PitchQuery_t*)lp;
+	BGI_UNUSED(tm);
+	BGI_UNUSED(type);
+	q->pitch = lf->lfPitchAndFamily & 3;
+	return 0;
+}
+
+static int RendererPitch(void* user, const char* face)
+{
+	LOGFONTW lf;
+	PitchQuery_t q;
+	HDC dc;
+	BGI_UNUSED(user);
+	memset(&lf, 0, sizeof lf);
+	memset(&q, 0, sizeof q);
+	Win32_ToWide(face, lf.lfFaceName, (int)BGI_COUNTOF(lf.lfFaceName));
+	lf.lfCharSet = DEFAULT_CHARSET;
+	dc = GetDC(NULL);
+	EnumFontFamiliesExW(dc, &lf, (FONTENUMPROCW)PitchProc, (LPARAM)&q, 0);
+	ReleaseDC(NULL, dc);
+	return q.pitch;
 }
 
 // GDI's answer is exact: the same enumeration (the fonts from memory, which it does not list, the engine knows itself)
@@ -337,11 +369,23 @@ static OsFont_t* FontOpen(const char* face, int height, int width, int bold, int
 {
 	WCHAR wface[0x100];
 	HFONT font;
+	OsFont_t* f;
 	Win32_ToWide(face, wface, (int)BGI_COUNTOF(wface));
 	width = OwnWidth(wface, height, width, bold ? FW_BOLD : FW_THIN, italic ? 1 : 0);
 	font = CreateFontW(height, width, 0, 0, bold ? FW_BOLD : FW_THIN, italic ? 1 : 0, 0, 0, SHIFTJIS_CHARSET,
 		OUT_TT_PRECIS, 0, PROOF_QUALITY, FIXED_PITCH, wface);
-	return FontNew(font, 8);
+	f = FontNew(font, 8);
+	if(f && height < 0)
+	{
+		TEXTMETRICW tm;
+		if(GetTextMetricsW(f->dc, &tm))
+		{
+			f->yOffset = tm.tmAscent - ((-height * 7) / 8);
+			if(f->yOffset < 0)
+				f->yOffset = 0;
+		}
+	}
+	return f;
 }
 
 /* the GDI text instruction's font - CreateFont(size, size / 2, 0, 0,
@@ -417,7 +461,7 @@ static int FontDraw(OsFont_t* f, const char* sjis, int len, int w, int h)
 	for(y = 0; y < h; y++)
 		memset((uint8_t*)f->bits + (size_t)y * (size_t)f->pitch, 0, (size_t)f->pitch);
 	wn = FontCharWide(sjis, len, wide);
-	TextOutW(f->dc, 0, 0, wide, wn);
+	TextOutW(f->dc, 0, -f->yOffset, wide, wn);
 	GdiFlush(); // the DIB bits are only valid once GDI has finished drawing
 	return 1;
 }
@@ -516,6 +560,22 @@ static int RendererAdvance(void* user, void* font, const char* ch, int len)
 	return FontCharAdvance((OsFont_t*)font, ch, len);
 }
 
+static int RendererAbc(void* user, void* font, const char* ch, int len, float out[3])
+{
+	OsFont_t* f = (OsFont_t*)font;
+	WCHAR wide[2];
+	ABCFLOAT abc;
+	BGI_UNUSED(user);
+	if(!f || !f->dc || FontCharWide(ch, len, wide) != 1 ||
+		(wide[0] >= 0xd800 && wide[0] <= 0xdfff) ||
+		!GetCharABCWidthsFloatW(f->dc, wide[0], wide[0], &abc))
+		return 0;
+	out[0] = abc.abcfA;
+	out[1] = abc.abcfB;
+	out[2] = abc.abcfC;
+	return 1;
+}
+
 static int RendererAddFile(void* user, const char* path)
 {
 	BGI_UNUSED(user);
@@ -554,7 +614,7 @@ static int RendererEnumFaces(void* user, char* buf, int charset, int* bytes)
 
 static const OpenBGI_FontRenderer_t kRenderer = {sizeof(OpenBGI_FontRenderer_t), RendererOpen, RendererOpenMono, RendererClose, RendererRender,
 	RendererRenderMono, RendererAdvance, RendererAddFile, RendererAddMemory, RendererFaceExists, RendererFaceInstalled,
-	RendererEnumFaces, RendererAddSubstitute};
+	RendererEnumFaces, RendererAddSubstitute, RendererPitch, RendererAbc};
 
 // the engine draws with GDI here, as the original
 const OpenBGI_FontRenderer_t* OS_FontRenderer(void)

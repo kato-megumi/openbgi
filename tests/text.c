@@ -380,6 +380,41 @@ static void TestMarkup(OpenBGI_t* o)
 	n = CountNodes(&rich, 2, &k);
 	CHECK(n == 9);
 	RichState_Free(&rich);
+	// A zero divisor uses the font's advances and bearings, not touching ink boxes.
+	{
+		FontInfo_t fi;
+		Glyph_t glyph;
+		int32_t measured[3];
+		int savedRecip = o->text.textScaleRecip;
+		int a, b, space, leftA, leftB, span, tail;
+		Engine_SelectProfile(o, "1.651");
+		CHECK(Text_SetScaleDivisor(o, 0) == 1);
+		CHECK(BmpMgr_FontInfo(mgr, &fi, font));
+		FontRaster_Glyph(o, fi.font, &glyph, 0x82a0);
+		FontRaster_LayoutMetrics(o, fi.font, 0x82a0, &glyph, &leftA, &span, &tail);
+		a = leftA + span + tail;
+		FontRaster_Glyph(o, fi.font, &glyph, 'A');
+		FontRaster_LayoutMetrics(o, fi.font, 'A', &glyph, &leftB, &span, &tail);
+		b = leftB + span + tail;
+		FontRaster_Glyph(o, fi.font, &glyph, ' ');
+		FontRaster_LayoutMetrics(o, fi.font, ' ', &glyph, &space, &span, &tail);
+		space += span + tail;
+		cur[0] = cur[1] = 0;
+		CHECK(Text_LayoutCoreH(o, &rich, &lines, "\x82\xa0" "A\x82\xa0", 0, &dict, cur, &area, 24, font, 1, 0, 0xffffff, style) == 1);
+		CHECK(Text_Measure(o, measured, "\x82\xa0" "A\x82\xa0", font, 1) == 1);
+		CHECK(a > 0 && b > 0 && cur[0] == 2 * a + b && measured[0] == cur[0]);
+		CHECK(NthNode(&rich, 0)->x == leftA);
+		CHECK(NthNode(&rich, 1)->x == a + leftB);
+		CHECK(NthNode(&rich, 2)->x == a + b + leftA);
+		RichState_Free(&rich);
+		cur[0] = cur[1] = 0;
+		CHECK(Text_LayoutCoreH(o, &rich, &lines, "A A", 0, &dict, cur, &area, 24, font, 1, 0, 0xffffff, style) == 1);
+		CHECK(Text_Measure(o, measured, "A A", font, 1) == 1);
+		CHECK(space > 0 && cur[0] == 2 * b + space && measured[0] == cur[0]);
+		CHECK(NthNode(&rich, 2)->x == b + space + leftB);
+		RichState_Free(&rich);
+		o->text.textScaleRecip = savedRecip;
+	}
 	Text_SetBmpMgrPtr(o, NULL);
 	BmpMgr_Delete(mgr);
 }
@@ -603,6 +638,80 @@ static void TestLaterRules(OpenBGI_t* o)
 	Engine_SelectProfile(o, "1.69/444");
 }
 
+static void* AbcTestOpen(void* user, const char* face, int height, int width, int bold, int italic)
+{
+	(void)face; (void)height; (void)width; (void)bold; (void)italic;
+	return user;
+}
+
+static void AbcTestClose(void* user, void* font)
+{
+	(void)user; (void)font;
+}
+
+static void AbcTestRender(void* user, void* font, const char* ch, int len, uint8_t* buf, int pitch, int w, int h)
+{
+	int y;
+	(void)user; (void)font; (void)ch; (void)len;
+	for(y = 0; y < h; y++)
+	{
+		memset(buf + y * pitch, 0, (size_t)w);
+		if(w > 8) buf[y * pitch + 8] = 255;
+	}
+}
+
+static int AbcTestMetrics(void* user, void* font, const char* ch, int len, float out[3])
+{
+	(void)user; (void)font;
+	out[0] = -6; out[1] = (ch[0] == ' ' || len == 3) ? 36 : 34; out[2] = 5;
+	return 1;
+}
+
+static void TestAbcWidths(void)
+{
+	OpenBGI_Host_t host = *OS_Host();
+	OpenBGI_FontRenderer_t renderer = {0};
+	OpenBGI_t* o;
+	BmpMgr_t* mgr = BmpMgr_New(8);
+	int font = 0;
+	int32_t widths[9], count = 0;
+	int32_t cur[2] = {0, 0}, lines, style[5] = {0, 0, 0, 0, 0}, measured[3];
+	Rect_t area = {-100, 0, 639, 199};
+	RichState_t rich = {0};
+	RubyDict_t dict = {0};
+	renderer.size = sizeof renderer;
+	renderer.open = AbcTestOpen;
+	renderer.close = AbcTestClose;
+	renderer.render = AbcTestRender;
+	renderer.abc = AbcTestMetrics;
+	host.fontRenderer = &renderer;
+	host.user = &renderer;
+	o = OpenBGI_New(&host);
+	CHECK(o != NULL);
+	if(!o) { BmpMgr_Delete(mgr); return; }
+	Engine_SelectProfile(o, "1.685");
+	Gfx_SetAntialias(o, 1);
+	Text_SetBmpMgrPtr(o, mgr);
+	CHECK(BmpMgr_FontOpen(o, mgr, &font, "test", 32, 100, 0) == 0);
+	Gfx_SetScreenMode(o, PM_ARGB32);
+	CHECK(Text_SetScaleDivisor(o, 0) == 1);
+	CHECK(Text_LayoutCoreH(o, &rich, &lines, "AA", 0, &dict, cur, &area, 32, font, 1, 0, 0xffffff, style) == 1);
+	CHECK(cur[0] == 16 && NthNode(&rich, 0)->x == -1 && NthNode(&rich, 1)->x == 7);
+	CHECK(Text_Measure(o, measured, "AA", font, 1) && measured[0] == 16 && measured[1] == 16 && measured[2] == 15);
+	RichState_Free(&rich);
+	CHECK(Text_AbcWidths(o, widths, &count, "A A", font) && count == 3);
+	CHECK(widths[0] == -1 && widths[1] == 9 && widths[2] == 1);
+	CHECK(widths[3] == 0 && widths[4] == 8 && widths[5] == 0);
+	CHECK(widths[6] == -1 && widths[7] == 9 && widths[8] == 1);
+	Text_SetEncoding(o, TEXT_UTF8);
+	CHECK(Text_AbcWidths(o, widths, &count, "A\xe3\x80\x80", font) && count == 2);
+	CHECK(widths[3] == 0 && widths[4] == 8 && widths[5] == 0);
+	CHECK(Text_AbcWidths(o, NULL, &count, "A A", font) && count == 3);
+	Text_SetBmpMgrPtr(o, NULL);
+	BmpMgr_Delete(mgr);
+	OpenBGI_Delete(o);
+}
+
 int main(void)
 {
 	OpenBGI_t* o = OpenBGI_New(OS_Host()); // the engine whose code the test runs
@@ -616,6 +725,7 @@ int main(void)
 	TestMarkup(o);
 	TestLayoutExtensions(o);
 	TestLaterRules(o);
+	TestAbcWidths();
 	OS_Shutdown();
 	if(gFails)
 	{

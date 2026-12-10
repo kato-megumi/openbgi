@@ -1059,6 +1059,14 @@ static int DrawnAdvance(void* user, void* font, const char* ch, int len)
 	return p->drawn->advance(NULL, font, text, len);
 }
 
+static int DrawnAbc(void* user, void* font, const char* ch, int len, float out[3])
+{
+	Preview_t* p = (Preview_t*)user;
+	char buf[16];
+	const char* text = DrawnText(p, ch, &len, buf, sizeof buf);
+	return p->drawn->abc(NULL, font, text, len, out);
+}
+
 static int DrawnAddFile(void* user, const char* path)
 {
 	BGI_UNUSED(user);
@@ -1093,6 +1101,14 @@ static int DrawnFaceInstalled(void* user, const char* face)
 	char buf[1024];
 	int len = -1;
 	return p->drawn->faceInstalled(NULL, DrawnText(p, face, &len, buf, sizeof buf));
+}
+
+static int DrawnPitch(void* user, const char* face)
+{
+	Preview_t* p = (Preview_t*)user;
+	char buf[1024];
+	int len = -1;
+	return p->drawn->pitch(NULL, DrawnText(p, face, &len, buf, sizeof buf));
 }
 
 // the faces' names come back in the back end's encoding: into the run's
@@ -1218,6 +1234,8 @@ static void PreviewHost(Preview_t* p)
 		r->faceInstalled = DrawnFaceInstalled;
 		r->enumFaces = DrawnEnumFaces;
 		r->addSubstitute = p->drawn->addSubstitute ? DrawnAddSubstitute : NULL;
+		r->pitch = p->drawn->pitch ? DrawnPitch : NULL;
+		r->abc = p->drawn->abc ? DrawnAbc : NULL;
 		p->host.fontRenderer = r;
 		p->host.textEncoding = HostTextEncoding;
 	}

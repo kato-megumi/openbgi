@@ -152,7 +152,7 @@ int Text_LayoutCoreH(OpenBGI_t* o, RichState_t* rich, int32_t* outLines, const c
 		const char* nextPtr;
 		const FontInfo_t* cf;
 		uint32_t code;
-		int len, dbcs, width, gap, extra, advanceX, nextPos, closingFollows = 0, limit, skipChars = 0, cw;
+		int len, dbcs, width, gap, extra, advanceX, nextPos, closingFollows = 0, limit, skipChars = 0, cw, natural, step, naturalLeft = 0;
 		uint8_t c = (uint8_t)*p;
 
 		if(c < 0x20)
@@ -194,6 +194,7 @@ int Text_LayoutCoreH(OpenBGI_t* o, RichState_t* rich, int32_t* outLines, const c
 		cw = FontInfo_GlyphW(cf);
 		len = TextGetChar(o, &code, p);
 		dbcs = TextIsWide(o, code, len);
+		natural = proportional && o->engine.profile->gen >= GEN_1_644 && o->text.textScaleRecip == 0;
 		if((m.on || o->text.textWordWrap) && hang)
 		{
 			// a space that would end the line is dropped with a line break
@@ -222,7 +223,18 @@ int Text_LayoutCoreH(OpenBGI_t* o, RichState_t* rich, int32_t* outLines, const c
 			Rect_t r = {0, size - 1, view.w - 1, size - 1};
 			Bmp_Fill(&view, &r, m.colour | 0xff000000u);
 		}
-		if(proportional)
+		if(natural)
+		{
+			Bmp_CropGlyph(&view, &g);
+			width = view.w;
+			gap = 0;
+			{
+				int span, tail;
+				FontRaster_LayoutMetrics(o, cf->font, (int)code, &g, &naturalLeft, &span, &tail);
+				step = naturalLeft + span + tail;
+			}
+		}
+		else if(proportional)
 		{
 			Bmp_CropGlyph(&view, &g);
 			gap = Text_PropGap(o, &g, cw);
@@ -233,6 +245,8 @@ int Text_LayoutCoreH(OpenBGI_t* o, RichState_t* rich, int32_t* outLines, const c
 			width = dbcs ? cw : cw / 2;
 			gap = 0;
 		}
+		if(!natural)
+			step = width + gap;
 		// 1.492 on: the font's extra width, and half a glyph more in italics
 		extra = 0;
 		if(m.on)
@@ -242,7 +256,7 @@ int Text_LayoutCoreH(OpenBGI_t* o, RichState_t* rich, int32_t* outLines, const c
 
 		// how far the cursor moves; a word, the ruby word and trailing
 		// punctuation may widen it
-		advanceX = width + gap - (gap >> 1) + Layout_Pitch(o, proportional, cf);
+		advanceX = step - (gap >> 1) + Layout_Pitch(o, proportional, cf);
 		nextPos = pos + len;
 		nextPtr = str + nextPos;
 		if(m.on || o->text.textWordWrap)
@@ -348,9 +362,9 @@ int Text_LayoutCoreH(OpenBGI_t* o, RichState_t* rich, int32_t* outLines, const c
 			else
 				pendingClose = 0; // the remembered closing character overhangs
 		}
-		node->x = cur[0] + (gap >> 1);
+		node->x = cur[0] + (natural ? naturalLeft : gap >> 1);
 		node->y = cur[1] + rubySize; // the reading's room is above the glyph
-		cur[0] += width + gap + Layout_Pitch(o, proportional, cf);
+		cur[0] += step + Layout_Pitch(o, proportional, cf);
 		*link = node;
 		link = &node->next;
 		m.delay += o->text.rubyCharDelay;

@@ -109,7 +109,7 @@
  * host of another major, or of a newer minor than the library's.
  * OpenBGI_ApiVersion is the library's. */
 #define OPENBGI_API_MAJOR   1
-#define OPENBGI_API_MINOR   1
+#define OPENBGI_API_MINOR   2
 #define OPENBGI_API_VERSION ((OPENBGI_API_MAJOR << 16) | OPENBGI_API_MINOR)
 
 /* What marks the library's functions (OPENBGI_API): C linkage for a
@@ -202,8 +202,8 @@ typedef struct OpenBGI_FontRenderer
 	uint32_t size; // sizeof(OpenBGI_FontRenderer_t) as the host was compiled
 	/* CreateFontA(height, width, 0, 0, bold ? FW_BOLD : FW_THIN, italic, 0,
 	 * 0, SHIFTJIS_CHARSET, OUT_TT_PRECIS, 0, PROOF_QUALITY, FIXED_PITCH,
-	 * face): `height` the cell (ascent and descent), `width` the half-width
-	 * character's, a full-width one twice as wide; NULL when it cannot */
+	 * face): positive `height` is the cell height; negative is character
+	 * height. `width` is the half-width character's; NULL when it cannot. */
 	void* (*open)(void* user, const char* face, int height, int width, int bold, int italic);
 	// the GDI text instruction's font: CreateFontA(size, size / 2, ..., DRAFT_QUALITY, FIXED_PITCH | FF_ROMAN, face)
 	void* (*openMono)(void* user, const char* face, int size, int bold);
@@ -238,6 +238,12 @@ typedef struct OpenBGI_FontRenderer
 	 * full-width one as it is in the MS fonts).  NULL when `open` gives
 	 * every font its own proportions: addMemory is called then.  1 ok */
 	int (*addSubstitute)(void* user, const void* data, uint32_t size);
+	/* The exact face's GDI pitch: 0 default/unknown, 1 fixed, 2 variable.
+	 * When "91 0D" is enabled, variable faces are opened with width 0. */
+	int (*pitch)(void* user, const char* face);
+	/* ABC bearings and width of one character in device pixels; 1 when
+	 * measured, 0 when unavailable. The engine scales and rounds them. */
+	int (*abc)(void* user, void* font, const char* ch, int len, float out[3]);
 } OpenBGI_FontRenderer_t;
 
 /* What a host does itself (OpenBGI_Host_t.caps).  OPENBGI_CAP_DIALOGS:

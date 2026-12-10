@@ -1263,6 +1263,45 @@ static void TestWatchWindows(void)
 	CHECK(o->vm.optableB0[0xB0] == NULL);
 }
 
+static int PitchExists(void* user, const char* face)
+{
+	(void)user;
+	return strcmp(face, "Missing") != 0;
+}
+
+static int PitchVariable(void* user, const char* face)
+{
+	(void)user;
+	return strcmp(face, "Variable") == 0 ? 2 : 1;
+}
+
+static void TestFontPitch(void)
+{
+	const OpenBGI_FontRenderer_t* saved = o->host.fontRenderer;
+	OpenBGI_FontRenderer_t renderer = {0};
+	const char* faces[] = {"Fixed", "Variable", "Missing"};
+	const uint32_t found[] = {1, 1, 0}, pitch[] = {1, 2, 0xdeadbeef};
+	int i;
+	renderer.size = sizeof renderer;
+	renderer.faceExists = PitchExists;
+	renderer.pitch = PitchVariable;
+	o->host.fontRenderer = &renderer;
+	for(i = 0; i < 3; i++)
+	{
+		SetStr(0x300, faces[i]);
+		SetDWord(0x400, 0xdeadbeef);
+		Thread_Push(t, Data(0x400));
+		Thread_Push(t, Data(0x300));
+		CHECK(RunB0(0xC6) == found[i] && DWord(0x400) == pitch[i]);
+	}
+	renderer.pitch = NULL;
+	SetStr(0x300, "Fixed");
+	Thread_Push(t, Data(0x400));
+	Thread_Push(t, Data(0x300));
+	CHECK(RunB0(0xC6) == 1 && DWord(0x400) == 0);
+	o->host.fontRenderer = saved;
+}
+
 int main(void)
 {
 	o = OpenBGI_New(OS_Host());
@@ -1288,6 +1327,7 @@ int main(void)
 	TestChildBlitRect();
 	TestCfgDialogs();
 	TestFontAliasDefaults();
+	TestFontPitch();
 	TestWatchWindows();
 	FileSet_Delete(o, o->files.arcMgr);
 	o->files.arcMgr = NULL;

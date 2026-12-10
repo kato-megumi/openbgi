@@ -70,7 +70,8 @@ int Text_Measure(OpenBGI_t* o, int32_t out[3], const char* str, int font, int pr
 int Text_MeasureInfo(OpenBGI_t* o, int32_t out[3], const char* str, const FontInfo_t* fi, int proportional)
 {
 	Bmp_t cell;
-	int glyphW, total = 0, firstHalf = 0, first = 1, gap = 0, pitch;
+	int glyphW, total = 0, firstHalf = 0, first = 1, gap = 0, pitch, naturalLeft = 0, naturalRight = 0;
+	int natural = proportional && o->engine.profile->gen >= GEN_1_644 && o->text.textScaleRecip == 0;
 
 	pitch = proportional ? 0 : o->text.charPitch;
 	if(!proportional && o->engine.profile->gen >= GEN_1_521 && fi->font)
@@ -86,7 +87,18 @@ int Text_MeasureInfo(OpenBGI_t* o, int32_t out[3], const char* str, const FontIn
 		int dbcs = TextIsWide(o, code, len);
 
 		Text_PaintGlyph(o, &view, &g, (int)code, fi->font, 0xffffff);
-		if(proportional)
+		if(natural)
+		{
+			int left, span;
+			FontRaster_LayoutMetrics(o, fi->font, (int)code, &g, &left, &span, &naturalRight);
+			if(first)
+			{
+				first = 0;
+				naturalLeft = left;
+			}
+			total += left + span + naturalRight;
+		}
+		else if(proportional)
 		{
 			Bmp_CropGlyph(&view, &g);
 			gap = Text_PropGap(o, &g, glyphW);
@@ -108,46 +120,57 @@ int Text_MeasureInfo(OpenBGI_t* o, int32_t out[3], const char* str, const FontIn
 	BGI_Free(cell.pixels);
 	total -= pitch; // no pitch after the last character
 	out[0] = total;
-	out[1] = total + (gap >> 1) - firstHalf - gap;
-	out[2] = total + (gap >> 1) - gap;
+	out[1] = natural ? total - naturalLeft - naturalRight : total + (gap >> 1) - firstHalf - gap;
+	out[2] = natural ? total - naturalRight : total + (gap >> 1) - gap;
 	return 1;
 }
 
-/* "92 99" (1.653 on): the ABC widths of every character of `str` in
- * font `font` - A the blank columns before the ink, B the ink width, C
- * the blank columns after it up to the fixed advance (the full glyph
- * width, half of it for a single-byte character) - as three words per
- * character into `out` (NULL counts only); *outCount receives the number
- * of characters.  The original asks GDI for the ABC of each glyph; here
- * the ink extent of the rasterised glyph stands in.  1 ok, 0 unknown
- * font. */
+/* "92 99" (1.644 on): each character's ABC widths, individually rounded
+ * after scaling, into `out` (NULL counts only); *outCount gets the count.
+ * A blank has its whole advance in B. If the renderer cannot supply ABC
+ * metrics, its rasterised ink and advance provide an approximation. */
 int Text_AbcWidths(OpenBGI_t* o, int32_t* out, int32_t* outCount, const char* str, int font)
 {
 	FontInfo_t fi;
-	Bmp_t cell;
+	Bmp_t cell = {0};
 	int glyphW, n = 0;
 	if(!BmpMgr_FontInfo(o->text.textBmpMgr, &fi, font))
 		return 0;
-	Bmp_AllocScreen(o, &cell, 2 * fi.size, fi.size, 1);
 	glyphW = FontInfo_GlyphW(&fi);
 	while(*str)
 	{
-		Bmp_t view = cell;
-		Glyph_t g;
 		uint32_t code;
 		int len = TextGetChar(o, &code, str);
-		int adv = TextIsWide(o, code, len) ? glyphW : glyphW / 2;
 		if(out)
 		{
-			int a, b;
-			Text_PaintGlyph(o, &view, &g, (int)code, fi.font, 0xffffff);
-			a = g.left;
-			b = g.right >= g.left ? g.right - g.left + 1 : 0;
-			if(!b)
-				a = 0;
-			out[n * 3] = a;
-			out[n * 3 + 1] = b;
-			out[n * 3 + 2] = adv - a - b;
+			float abc[3];
+			int32_t* rec = out + n * 3;
+			int space = code == 0x20 || code == (o->enc.textUtf8 ? 0x3000 : 0x8140);
+			if(FontRaster_Abc(o, fi.font, (int)code, abc))
+			{
+				rec[0] = (int)(abc[0] + 0.5f);
+				rec[1] = (int)(abc[1] + 0.5f);
+				rec[2] = (int)(abc[2] + 0.5f);
+			}
+			else
+			{
+				Bmp_t view;
+				Glyph_t g;
+				int a, b, adv = FontRaster_Advance(o, fi.font, (int)code);
+				if(adv <= 0)
+					adv = TextIsWide(o, code, len) ? glyphW : glyphW / 2;
+				if(!cell.pixels)
+					Bmp_AllocScreen(o, &cell, 2 * fi.size, fi.size, 1);
+				view = cell;
+				Text_PaintGlyph(o, &view, &g, (int)code, fi.font, 0xffffff);
+				a = space ? 0 : g.left;
+				b = space ? adv : g.right >= g.left ? g.right - g.left + 1 : 0;
+				if(!b)
+					a = 0;
+				rec[0] = a;
+				rec[1] = b;
+				rec[2] = adv - a - b;
+			}
 		}
 		n++;
 		str += len;
