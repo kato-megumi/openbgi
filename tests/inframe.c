@@ -270,7 +270,7 @@ static void FRender(void* user, void* font, const char* ch, int len, uint8_t* bu
 			buf[y * pitch + x] = x >= adv / 5 && x < adv * 4 / 5 && y >= f->h / 4 && y < f->h * 3 / 4 ? 255 : 0;
 }
 
-static const OpenBGI_FontRenderer_t kRenderer = {sizeof(OpenBGI_FontRenderer_t), FOpen, NULL, FClose, FRender, NULL, FAdvance, NULL, NULL, NULL, NULL, NULL, NULL};
+static const OpenBGI_FontRenderer_t kRenderer = {sizeof(OpenBGI_FontRenderer_t), FOpen, NULL, FClose, FRender, NULL, FAdvance, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
 
 // ---- the groups -----------------------------------------------------------------------
 

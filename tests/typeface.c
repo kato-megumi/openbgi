@@ -41,6 +41,7 @@
 #include "bgi/ftfont.h"
 #include "bgi/fontfile.h"
 #include "bgi/gfx/typeface.h"
+#include "bgi/gfx/font.h"
 #include "bgi/core.h"
 #include "host/os.h"
 #include "host/os_common.h"
@@ -84,9 +85,9 @@ typedef struct Table
  * and OS/2 alike), with the glyphs given (sorted by character, .notdef
  * first) and the family `family`; the OS/2 table names the code pages
  * `codePages`.  The bytes written to `out`. */
-static size_t MakeTtf(uint8_t* out, const char* family, const TGlyph_t* g, int n, uint32_t codePages)
+static size_t MakeTtf(uint8_t* out, const char* family, const TGlyph_t* g, int n, uint32_t codePages, int fixed)
 {
-	static Table_t t[9];
+	static Table_t t[10];
 	size_t off, len;
 	int i, k, segs = 0;
 	uint32_t glyf = 0;
@@ -97,6 +98,7 @@ static size_t MakeTtf(uint8_t* out, const char* family, const TGlyph_t* g, int n
 	t[3].tag = "head";
 	t[4].tag = "hhea";
 	t[5].tag = "hmtx";
+	t[9].tag = "post";
 	t[6].tag = "loca";
 	t[7].tag = "maxp";
 	t[8].tag = "name";
@@ -231,14 +233,18 @@ static size_t MakeTtf(uint8_t* out, const char* family, const TGlyph_t* g, int n
 			Be16(p + 18 + i * 2, (uint8_t)family[i]);
 		t[8].len = 18 + fl * 2;
 	}
+	// post: fixed-pitch metadata, including CJK fonts with half-width glyphs.
+	Be32(t[9].data, 0x00030000);
+	Be32(t[9].data + 12, (uint32_t)fixed);
+	t[9].len = 32;
 	// the table directory, then the tables, each on four bytes
 	Be32(out, 0x00010000);
-	Be16(out + 4, 9);
+	Be16(out + 4, 10);
 	Be16(out + 6, 128);
 	Be16(out + 8, 3);
-	Be16(out + 10, 9 * 16 - 128);
-	off = 12 + 9 * 16;
-	for(i = 0; i < 9; i++)
+	Be16(out + 10, 10 * 16 - 128);
+	off = 12 + 10 * 16;
+	for(i = 0; i < 10; i++)
 	{
 		uint8_t* r = out + 12 + i * 16;
 		memcpy(r, t[i].tag, 4);
@@ -275,14 +281,15 @@ static const TGlyph_t kHebrew[] = {
 	{0x5d0, 0, 0, 500, 500, 600},
 };
 
-static uint8_t gSans[4096], gSans2[4096], gHebrew[4096];
-static size_t gSansSize, gSans2Size, gHebrewSize;
+static uint8_t gSans[4096], gSans2[4096], gHebrew[4096], gFixed[4096];
+static size_t gSansSize, gSans2Size, gHebrewSize, gFixedSize;
 
 static void MakeFonts(void)
 {
-	gSansSize = MakeTtf(gSans, "Test Sans", kSans, (int)BGI_COUNTOF(kSans), 1u << 17);                    // Japanese
-	gSans2Size = MakeTtf(gSans2, "Other Sans", kSans2, (int)BGI_COUNTOF(kSans2), (1u << 0) | (1u << 18)); // Latin 1, simplified Chinese
-	gHebrewSize = MakeTtf(gHebrew, "Test Hebrew", kHebrew, (int)BGI_COUNTOF(kHebrew), 1u << 5);
+	gSansSize = MakeTtf(gSans, "Test Sans", kSans, (int)BGI_COUNTOF(kSans), 1u << 17, 0);
+	gSans2Size = MakeTtf(gSans2, "Other Sans", kSans2, (int)BGI_COUNTOF(kSans2), (1u << 0) | (1u << 18), 0);
+	gHebrewSize = MakeTtf(gHebrew, "Test Hebrew", kHebrew, (int)BGI_COUNTOF(kHebrew), 1u << 5, 0);
+	gFixedSize = MakeTtf(gFixed, "Test Fixed", kSans, (int)BGI_COUNTOF(kSans), 1u << 17, 1);
 }
 
 // ---- the host's stand-ins ----------------------------------------------------------------
@@ -422,13 +429,30 @@ static void TestRaster(void)
 	FtFont_t* f;
 	uint8_t buf[40 * 40], bits[4 * 40];
 	int x0, y0, x1, y1, x, y, same;
+	float abc[3];
 	FtGlyph_t g;
 	CHECK(l != NULL);
 	if(!l)
 		return;
 	CHECK(FtFonts_AddMemory(l, gSans, (uint32_t)gSansSize, 0));
+	CHECK(FtFonts_AddMemory(l, gFixed, (uint32_t)gFixedSize, 0));
+	CHECK(FtFonts_Pitch(l, "Test Fixed") == 1 && FtFonts_Pitch(l, "Test Sans") == 2);
 	CHECK(!FtFonts_AddMemory(l, "not a font", 10, 1));
 	CHECK(FtFonts_HasFamily(l, "Test Sans") && FtFonts_HasFamily(l, "TEST SANS") && !FtFonts_HasFamily(l, "Test"));
+
+	// "91 0D": a variable-pitch face keeps its natural width rather than
+	// being stretched to twice the requested half-width.
+	f = FtFont_OpenRaster(l, "Test Sans", 20, 5, 0, 0, 1);
+	CHECK(f != NULL && FtFont_Advance(f, 0x3042) == 20);
+	FtFont_Close(f);
+	f = FtFont_OpenRaster(l, "Test Sans", 20, 5, 0, 0, 0);
+	CHECK(f != NULL && FtFont_Advance(f, 0x3042) == 10);
+	FtFont_Close(f);
+	// Negative height is the GDI character-height mode used by a zero face adjustment.
+	f = FtFont_OpenRaster(l, "Test Sans", -20, 0, 0, 0, 0);
+	CHECK(f != NULL && FtFont_Height(f) == 20 && FtFont_Advance(f, 0x3042) == 20);
+	FtFont_Close(f);
+
 
 	// 20 pixels a cell, 10 a half-width character: 50 units a pixel, the baseline on row 16
 	f = FtFont_Open(l, "Test Sans", 20, 10, 0, 0);
@@ -460,17 +484,22 @@ static void TestRaster(void)
 	// the advances
 	CHECK(FtFont_Advance(f, 'A') == 10 && FtFont_Advance(f, 0x3042) == 20);
 	CHECK(FtFont_FaceAdvance(f, 'A') == 10 * 64);
+	CHECK(FtFont_Abc(f, 'A', abc) && abc[0] == 2.0f && abc[1] == 6.0f && abc[2] == 2.0f);
+	CHECK(FtFont_Abc(f, ' ', abc) && abc[0] == 0.0f && abc[1] == 0.0f && abc[2] == 10.0f);
+	CHECK(!FtFont_Abc(NULL, 'A', abc));
 	CHECK(FtFont_Glyph(f, 'A', 1, &g) && g.x == 2 && g.y == 2 && g.width == 6 && g.rows == 14 && g.advance == 640 && !g.mono);
 	// the space draws nothing, a character the face lacks is the face's box (no font has it)
 	FtFont_Render(f, ' ', buf, 40, 20, 20);
 	CHECK(InkCount(buf, 40, 20, 20) == 0);
 	FtFont_Render(f, 0x4e00, buf, 40, 20, 20);
 	CHECK(Ink(buf, 40, 20, 20, &x0, &y0, &x1, &y1) && x0 == 1 && x1 == 8 && y0 == 6 && y1 == 15);
+	CHECK(FtFont_Abc(f, 0x4e00, abc) && abc[0] == 1.0f && abc[1] == 8.0f && abc[2] == 1.0f);
 	CHECK(gHost.lastChar == 0x4e00);
 	// Hebrew from the font the host finds, on the same baseline and scale
 	FtFont_Render(f, 0x5d0, buf, 40, 20, 20);
 	CHECK(Ink(buf, 40, 20, 20, &x0, &y0, &x1, &y1) && x0 == 0 && x1 == 9 && y0 == 6 && y1 == 15);
 	CHECK(FtFont_Advance(f, 0x5d0) == 12);
+	CHECK(FtFont_Abc(f, 0x5d0, abc) && abc[0] == 0.0f && abc[1] == 10.0f && abc[2] == 2.0f);
 	CHECK(FtFont_FaceAdvance(f, 0x5d0) == 500 * 64 / 50); // (the face's own .notdef: no stand-in here)
 	FtFont_Close(f);
 
@@ -478,6 +507,7 @@ static void TestRaster(void)
 	f = FtFont_Open(l, "Test Sans", 20, 5, 0, 0);
 	FtFont_Render(f, 'A', buf, 40, 20, 20);
 	CHECK(Ink(buf, 40, 20, 20, &x0, &y0, &x1, &y1) && x0 == 1 && x1 == 3 && y0 == 2 && y1 == 15);
+	CHECK(FtFont_Abc(f, 'A', abc) && abc[0] == 1.0f && abc[1] == 3.0f && abc[2] == 1.0f);
 	CHECK(FtFont_Advance(f, 'A') == 5);
 	FtFont_Close(f);
 
@@ -488,7 +518,11 @@ static void TestRaster(void)
 	FtFont_Close(f);
 	f = FtFont_Open(l, "Test Sans", 20, 10, 1, 0);
 	FtFont_Render(f, 'A', buf, 40, 20, 20);
+	CHECK(FtFont_Abc(f, 'A', abc) && abc[0] == 2.0f && abc[1] == 7.0f && abc[2] == 1.0f);
 	CHECK(InkCount(buf, 40, 20, 20) > x);
+	FtFont_Close(f);
+	f = FtFont_Open(l, "Test Sans", 20, 10, 0, 1);
+	CHECK(FtFont_Abc(f, 'A', abc) && abc[1] > 6.0f && abc[0] + abc[1] + abc[2] == 10.0f);
 	FtFont_Close(f);
 
 	CHECK(FtFont_Open(l, "Test Sans", 0, 10, 0, 0) == NULL);     // no height
@@ -586,6 +620,7 @@ static void TestEngine(void)
 	CHECK(Typefaces_AddMemory(o, gSans, (uint32_t)gSansSize, 0));
 	CHECK(gHost.added == 1 && gHost.addedSize == gSansSize);
 	CHECK(Typefaces_Installed(o, "Test Sans") && Typefaces_Exists(o, "TEST SANS"));
+	CHECK(Typefaces_Pitch(o, "Test Sans") == 2);
 	CHECK(!Typefaces_AddMemory(o, "not a font", 10, 0) && gHost.added == 1);
 	// drawn through the engine's rasteriser, the character in Shift-JIS
 	t = Typeface_Open(o, "Test Sans", 20, 10, 0, 0);
@@ -779,11 +814,17 @@ static int REnumFaces(void* user, char* buf, int charset, int* bytes)
 	return charset == 0x80;
 }
 
+static int RPitch(void* user, const char* face)
+{
+	(void)user;
+	return strcmp(face, "Variable") == 0 ? 2 : 1;
+}
+
 static const OpenBGI_FontRenderer_t kRenderer = {sizeof(OpenBGI_FontRenderer_t), ROpen, ROpenMono, RClose, RRender, RRenderMono, RAdvance, RAddFile,
-	RAddMemory, RFaceExists, RFaceInstalled, REnumFaces, RAddSubstitute};
+	RAddMemory, RFaceExists, RFaceInstalled, REnumFaces, RAddSubstitute, RPitch, NULL};
 // one that gives every font its own proportions: no call of its own for the engine's fonts
 static const OpenBGI_FontRenderer_t kPlainRenderer = {sizeof(OpenBGI_FontRenderer_t), ROpen, ROpenMono, RClose, RRender, RRenderMono, RAdvance, RAddFile,
-	RAddMemory, RFaceExists, RFaceInstalled, REnumFaces, NULL};
+	RAddMemory, RFaceExists, RFaceInstalled, REnumFaces, NULL, NULL, NULL};
 
 static OpenBGI_Host_t gRendererHost = {.size = sizeof(OpenBGI_Host_t), .api = OPENBGI_API_VERSION, .ticksMs = HostTicksMs, .perfNs = HostPerfNs, .localTime = HostLocalTime, .fontFiles = &kFiles, .fontRenderer = &kRenderer, .caps = OPENBGI_CAP_DIALOGS};
 
@@ -813,6 +854,7 @@ static void TestRenderer(void)
 	CHECK(t != NULL && gR.monos == 1 && gR.height == 12 && gR.bold);
 	// the questions go to the renderer; a font handed over as data is installed besides
 	CHECK(Typefaces_Exists(o, "Here") && !Typefaces_Exists(o, "Gone") && gR.exists == 2);
+	CHECK(Typefaces_Pitch(o, "Fixed") == 1 && Typefaces_Pitch(o, "Variable") == 2);
 	CHECK(Typefaces_Installed(o, "Here") && !Typefaces_Installed(o, "Test Sans"));
 	CHECK(Typefaces_AddMemory(o, gSans, (uint32_t)gSansSize, 1) && gR.adds == 1);
 	CHECK(Typefaces_Installed(o, "Test Sans") && gHost.added == added); // (the host's font files are not told)
@@ -824,6 +866,31 @@ static void TestRenderer(void)
 	CHECK(!Typefaces_AddFile(o, "missing.ttf") && gR.files == 1 && gR.adds == 1);
 	OpenBGI_Delete(o); // (closes the mono font)
 	CHECK(gR.closes == 2);
+	// Only the glyph rasteriser and only variable-pitch faces use width 0.
+	o = OpenBGI_New(&gRendererHost);
+	o->ops.propFontAdvance = 1;
+	t = Typeface_OpenRaster(o, "Variable", 32, 16, 0, 0);
+	CHECK(t && gR.width == 0);
+	Typeface_Close(t);
+	t = Typeface_OpenRaster(o, "Fixed", 32, 16, 0, 0);
+	CHECK(t && gR.width == 16);
+	Typeface_Close(t);
+	o->ops.propFontAdvance = 0;
+	t = Typeface_OpenRaster(o, "Variable", 32, 16, 0, 0);
+	CHECK(t && gR.width == 16);
+	Typeface_Close(t);
+	{
+		FaceAdjust_t* adjust = (FaceAdjust_t*)BGI_Calloc(sizeof *adjust);
+		FontRaster_t* font = FontRaster_New();
+		snprintf(adjust->face, sizeof adjust->face, "%s", "Variable");
+		o->ops.faceAdjust = adjust;
+		CHECK(FontRaster_Init(o, font, "Variable", 32, 100, 0, 0, 8) == 0);
+		CHECK(gR.height == -32 * o->font.aaScale && gR.width == 0);
+		CHECK(FontRaster_Init(o, font, "Unadjusted", 32, 100, 0, 0, 8) == 0);
+		CHECK(gR.height == 32 * o->font.aaScale && gR.width == 16 * o->font.aaScale);
+		FontRaster_Delete(font);
+	}
+	OpenBGI_Delete(o);
 	// and as any font from memory where it does not
 	gRendererHost.fontRenderer = &kPlainRenderer;
 	o = OpenBGI_New(&gRendererHost);

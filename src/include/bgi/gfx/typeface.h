@@ -24,6 +24,8 @@ typedef struct Typeface Typeface_t;
 
 // the glyph rasteriser's font (CreateFontA with PROOF_QUALITY): NULL when no font can be had
 Typeface_t* Typeface_Open(OpenBGI_t* o, const char* face, int height, int width, int bold, int italic);
+// the glyph rasteriser's font, respecting the game's variable-pitch setting
+Typeface_t* Typeface_OpenRaster(OpenBGI_t* o, const char* face, int height, int width, int bold, int italic);
 // the GDI text instruction's font (DRAFT_QUALITY, size x size / 2)
 Typeface_t* Typeface_OpenMono(OpenBGI_t* o, const char* face, int size, int bold);
 void Typeface_Close(Typeface_t* t); // accepts NULL
@@ -34,6 +36,8 @@ void Typeface_Render(Typeface_t* t, const char* ch, int len, uint8_t* buf, int p
 void Typeface_RenderMono(Typeface_t* t, const char* ch, int len, uint8_t* bits, int pitch, int w, int h);
 // the character's advance in pixels
 int Typeface_Advance(Typeface_t* t, const char* ch, int len);
+// the character's ABC bearings and width in device pixels; 1 when available
+int Typeface_Abc(Typeface_t* t, const char* ch, int len, float out[3]);
 
 /* Smooth text for the engine's own user interface (the dialogs and the
  * text entry it draws in the frame): the face opened TYPEFACE_SMOOTH
@@ -66,6 +70,8 @@ int Typefaces_AddMemory(OpenBGI_t* o, const void* data, uint32_t size, int keep)
 int Typefaces_AddSubstitute(OpenBGI_t* o, const void* data, uint32_t size);
 // 1 when a face of exactly that name is installed ("B0 C4", "B0 C6"), or when that cannot be told
 int Typefaces_Exists(OpenBGI_t* o, const char* face);
+// Pitch of an installed face: 1 fixed, 2 variable, 0 when unavailable.
+int Typefaces_Pitch(OpenBGI_t* o, const char* face);
 // 1 when Typeface_Open would open the face itself rather than another
 int Typefaces_Installed(OpenBGI_t* o, const char* face);
 /* "B0 C4" / "B0 C5": the faces of a Windows charset (0x80 Shift-JIS, 0

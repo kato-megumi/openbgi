@@ -75,6 +75,7 @@ struct FtFont
 	uint32_t fbMiss[FALLBACK_MISS]; // blocks (code point >> 8) no font was found for: not searched again
 	int fbMissCount;
 	int height, width;   // as requested (pixels)
+	int characterHeight; // negative GDI height: em height rather than cell height
 	int bold;            // synthetic emboldening when the face is not bold itself
 	int italic;          // as requested
 	int oblique;         // shear the outlines: the face itself is not italic
@@ -399,6 +400,21 @@ static void FaceRelease(FtFonts_t* l, FaceRec_t* r)
 	free(r);
 }
 
+int FtFonts_Pitch(FtFonts_t* l, const char* family)
+{
+	OpenBGI_FontFile_t file;
+	FaceRec_t* rec;
+	int pitch;
+	if(!l || !ResolveFace(l, family, 0, 0, &file))
+		return 0;
+	rec = FaceAcquire(l, &file);
+	if(!rec)
+		return 0;
+	pitch = FT_IS_FIXED_WIDTH(rec->face) ? 1 : 2;
+	FaceRelease(l, rec);
+	return pitch;
+}
+
 // ---- opening ---------------------------------------------------------------------
 
 /* GDI's cell is usWinAscent + usWinDescent of the OS/2 table (the hhea
@@ -427,7 +443,7 @@ static void CellMetrics(FT_Face face, FT_Pos* ascUnits, FT_Pos* descUnits)
 /* scaled so that the GDI cell is `height` pixels and a full-width glyph
  * 2 * width (the em square is stretched when the two disagree), with
  * synthetic bold and italic when the face has none of its own */
-FtFont_t* FtFont_Open(FtFonts_t* l, const char* face, int height, int width, int bold, int italic)
+FtFont_t* FtFont_OpenRaster(FtFonts_t* l, const char* face, int height, int width, int bold, int italic, int natural)
 {
 	OpenBGI_FontFile_t file;
 	FtFont_t* f;
@@ -435,7 +451,7 @@ FtFont_t* FtFont_Open(FtFonts_t* l, const char* face, int height, int width, int
 	FT_Pos asc, desc, cell, fullAdv;
 	FT_UInt gi;
 
-	if(!l || height <= 0)
+	if(!l || height == 0)
 		return NULL;
 	if(!ResolveFace(l, face, bold, italic, &file))
 		return NULL;
@@ -448,7 +464,12 @@ FtFont_t* FtFont_Open(FtFonts_t* l, const char* face, int height, int width, int
 		free(f);
 		return NULL;
 	}
+	f->characterHeight = height < 0;
+	if(height < 0)
+		height = -height;
 	ft = f->rec->face;
+	if(natural && !FT_IS_FIXED_WIDTH(ft))
+		width = 0;
 	f->lib = l;
 	f->height = height;
 	f->width = width;
@@ -459,8 +480,18 @@ FtFont_t* FtFont_Open(FtFonts_t* l, const char* face, int height, int width, int
 	CellMetrics(ft, &asc, &desc);
 	cell = asc + desc;
 	// vertical: em size such that ascent + descent == height
-	f->emH = (FT_F26Dot6)(((int64_t)height * 64 * ft->units_per_EM + cell / 2) / cell);
-	f->ascent = (int)(((int64_t)height * asc + cell / 2) / cell);
+	if(f->characterHeight)
+	{
+		f->emH = (FT_F26Dot6)(height * 64);
+		f->ascent = (int)(((int64_t)height * asc + ft->units_per_EM / 2) / ft->units_per_EM);
+		if(f->ascent > height * 7 / 8)
+			f->ascent = height * 7 / 8;
+	}
+	else
+	{
+		f->emH = (FT_F26Dot6)(((int64_t)height * 64 * ft->units_per_EM + cell / 2) / cell);
+		f->ascent = (int)(((int64_t)height * asc + cell / 2) / cell);
+	}
 	/* horizontal: a full-width glyph (U+3042 "あ" as the specimen) must be
 	 * 2 * width pixels wide; a font without one is assumed to have
 	 * half-width characters of half an em */
@@ -504,6 +535,11 @@ FtFont_t* FtFont_Open(FtFonts_t* l, const char* face, int height, int width, int
 	f->next = l->fonts;
 	l->fonts = f;
 	return f;
+}
+
+FtFont_t* FtFont_Open(FtFonts_t* l, const char* face, int height, int width, int bold, int italic)
+{
+	return FtFont_OpenRaster(l, face, height, width, bold, italic, 0);
 }
 
 // release the size and the face reference (and those of the fallback fonts)
@@ -586,7 +622,8 @@ static int FallbackFor(FtFont_t* f, uint32_t cp, FT_Face* outFace, FT_Size* outS
 	}
 	CellMetrics(rec->face, &asc, &desc);
 	cell = asc + desc;
-	emH = (FT_F26Dot6)(((int64_t)f->height * 64 * rec->face->units_per_EM + cell / 2) / cell);
+	emH = f->characterHeight ? (FT_F26Dot6)(f->height * 64) :
+		(FT_F26Dot6)(((int64_t)f->height * 64 * rec->face->units_per_EM + cell / 2) / cell);
 	emW = (FT_F26Dot6)((int64_t)emH * f->emW / (f->emH ? f->emH : 1)); // as wide or narrow as the font itself
 	FT_Activate_Size(size);
 	FT_Set_Char_Size(rec->face, emW, emH, 72, 72);
@@ -600,12 +637,9 @@ static int FallbackFor(FtFont_t* f, uint32_t cp, FT_Face* outFace, FT_Size* outS
 
 // ---- rendering --------------------------------------------------------------------
 
-/* load, optionally embolden and shear, and render one glyph with the
- * font's size active (mono or 8-bit coverage as `mode` says), from the
- * font's face or - for a character it lacks - a fallback font's.  The
- * glyph slot holding the result, NULL when the glyph cannot be loaded or
- * rendered. */
-static FT_GlyphSlot LoadGlyph(FtFont_t* f, uint32_t cp, FT_Render_Mode mode)
+/* Load a glyph from the face used for rendering, including a fallback or
+ * the box for an unmapped character.  Apply the same synthetic styles. */
+static FT_GlyphSlot LoadGlyphData(FtFont_t* f, uint32_t cp, FT_Render_Mode mode, FT_Pos* left, FT_Pos* width)
 {
 	FT_Face ft = f->rec->face;
 	FT_Size size = f->size;
@@ -618,11 +652,47 @@ static FT_GlyphSlot LoadGlyph(FtFont_t* f, uint32_t cp, FT_Render_Mode mode)
 		gi = FT_Get_Char_Index(ft, 0x25a1); // "□" for an unmapped character, as GDI shows a box
 	if(FT_Load_Glyph(ft, gi, flags) != 0)
 		return NULL;
+	if(left)
+	{
+		*left = ft->glyph->metrics.horiBearingX;
+		*width = ft->glyph->metrics.width;
+	}
+	if(left && (f->boldStrength || f->oblique) && ft->glyph->format == FT_GLYPH_FORMAT_OUTLINE && ft->glyph->outline.n_points)
+	{
+		FT_BBox before, after;
+		FT_Outline_Get_CBox(&ft->glyph->outline, &before);
+		if(f->boldStrength)
+			FT_Outline_EmboldenXY(&ft->glyph->outline, f->boldStrength, 0);
+		if(f->oblique)
+			FT_GlyphSlot_Oblique(ft->glyph);
+		FT_Outline_Get_CBox(&ft->glyph->outline, &after);
+		*left += after.xMin - before.xMin;
+		*width += (after.xMax - after.xMin) - (before.xMax - before.xMin);
+		return ft->glyph;
+	}
 	if(f->boldStrength && ft->glyph->format == FT_GLYPH_FORMAT_OUTLINE)
 		FT_Outline_EmboldenXY(&ft->glyph->outline, f->boldStrength, 0);
 	if(f->oblique && ft->glyph->format == FT_GLYPH_FORMAT_OUTLINE)
 		FT_GlyphSlot_Oblique(ft->glyph);
-	return FT_Render_Glyph(ft->glyph, mode) == 0 ? ft->glyph : NULL;
+	return ft->glyph;
+}
+
+static FT_GlyphSlot LoadGlyph(FtFont_t* f, uint32_t cp, FT_Render_Mode mode)
+{
+	FT_GlyphSlot g = LoadGlyphData(f, cp, mode, NULL, NULL);
+	return g && FT_Render_Glyph(g, mode) == 0 ? g : NULL;
+}
+
+int FtFont_Abc(FtFont_t* f, uint32_t cp, float out[3])
+{
+	FT_GlyphSlot g;
+	FT_Pos left, width;
+	if(!f || !out || !(g = LoadGlyphData(f, cp, FT_RENDER_MODE_MONO, &left, &width)))
+		return 0;
+	out[0] = (float)left / 64.0f;
+	out[1] = (float)width / 64.0f;
+	out[2] = (float)(g->advance.x - left - width) / 64.0f;
+	return 1;
 }
 
 int FtFont_Glyph(FtFont_t* f, uint32_t cp, int antialiased, FtGlyph_t* out)
@@ -750,6 +820,13 @@ int FtFonts_HasFamily(const FtFonts_t* l, const char* family)
 	return 0;
 }
 
+int FtFonts_Pitch(FtFonts_t* l, const char* family)
+{
+	BGI_UNUSED(l);
+	BGI_UNUSED(family);
+	return 0;
+}
+
 FtFont_t* FtFont_Open(FtFonts_t* l, const char* face, int height, int width, int bold, int italic)
 {
 	BGI_UNUSED(l);
@@ -761,6 +838,12 @@ FtFont_t* FtFont_Open(FtFonts_t* l, const char* face, int height, int width, int
 	return NULL;
 }
 
+FtFont_t* FtFont_OpenRaster(FtFonts_t* l, const char* face, int height, int width, int bold, int italic, int natural)
+{
+	BGI_UNUSED(natural);
+	return FtFont_Open(l, face, height, width, bold, italic);
+}
+
 void FtFont_Close(FtFont_t* f)
 {
 	BGI_UNUSED(f);
@@ -769,6 +852,14 @@ void FtFont_Close(FtFont_t* f)
 int FtFont_Height(const FtFont_t* f)
 {
 	BGI_UNUSED(f);
+	return 0;
+}
+
+int FtFont_Abc(FtFont_t* f, uint32_t cp, float out[3])
+{
+	BGI_UNUSED(f);
+	BGI_UNUSED(cp);
+	BGI_UNUSED(out);
 	return 0;
 }
 

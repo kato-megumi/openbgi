@@ -84,6 +84,11 @@ const Glyph_t* FontRaster_Glyph(OpenBGI_t* o, FontRaster_t* f, Glyph_t* out, int
  * original places every glyph by its cell or its ink and never asks.  0
  * for a character the font cannot measure. */
 int FontRaster_Advance(OpenBGI_t* o, FontRaster_t* f, int code);
+// ABC values in final pixels, before rounding; 1 when the renderer provides them
+int FontRaster_Abc(OpenBGI_t* o, FontRaster_t* f, int code, float out[3]);
+/* Natural proportional placement: left bearing, glyph span and trailing
+ * bearing, in integer pixels. Falls back to ink bounds without ABC data. */
+void FontRaster_LayoutMetrics(OpenBGI_t* o, FontRaster_t* f, int code, const Glyph_t* glyph, int* left, int* span, int* tail);
 
 // ---- the cache of open fonts (owned by the bitmap manager) -----------------
 typedef struct FontReq // a pre-build request of "90 0E"

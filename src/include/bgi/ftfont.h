@@ -57,13 +57,19 @@ void FtFonts_Delete(FtFonts_t* l);
 int FtFonts_AddMemory(FtFonts_t* l, const void* data, uint32_t size, int copy);
 // 1 when a font handed over as data has the family (UTF-8, ASCII letters in either case)
 int FtFonts_HasFamily(const FtFonts_t* l, const char* family);
+// The resolved face's pitch: 1 fixed, 2 variable, 0 when unavailable.
+int FtFonts_Pitch(FtFonts_t* l, const char* family);
 
 /* Open a font as CreateFontA would (above): the face a UTF-8 family name,
  * bold and italic made up when the face has no such style of its own.
  * NULL for a height of 0, or when no file can be found or loaded. */
 FtFont_t* FtFont_Open(FtFonts_t* l, const char* face, int height, int width, int bold, int italic);
+// As FtFont_Open; when natural is set, variable-pitch faces use their natural width.
+FtFont_t* FtFont_OpenRaster(FtFonts_t* l, const char* face, int height, int width, int bold, int italic, int natural);
 void FtFont_Close(FtFont_t* f); // accepts NULL
 int FtFont_Height(const FtFont_t* f);
+// A, B and C widths in device pixels for the glyph used by the renderer; 0 on failure.
+int FtFont_Abc(FtFont_t* f, uint32_t cp, float out[3]);
 /* The glyph of code point `cp`, antialiased or in black and white, from
  * the font's face or the one standing in for it; 1 ok, 0 when it cannot be
  * loaded. */

@@ -115,10 +115,19 @@ static void BuildGlyph(OpenBGI_t* o, BidiCtx_t* x, BidiChar_t* ch, int delay)
 		// the ink where the font puts it, the pen moved by the font's advance
 		Bmp_CropGlyph(&view, &g);
 		width = view.w;
-		ch->dx = g.left;
-		ch->advance = ch->mark ? 0 : FontRaster_Advance(o, x->fi->font, (int)ch->code);
-		if(!ch->mark && ch->advance <= 0)
-			ch->advance = g.right + 1; // the font cannot measure: the ink's extent
+		if(x->proportional && o->engine.profile->gen >= GEN_1_644 && o->text.textScaleRecip == 0)
+		{
+			int span, tail;
+			FontRaster_LayoutMetrics(o, x->fi->font, (int)ch->code, &g, &ch->dx, &span, &tail);
+			ch->advance = ch->mark ? 0 : ch->dx + span + tail;
+		}
+		else
+		{
+			ch->dx = g.left;
+			ch->advance = ch->mark ? 0 : FontRaster_Advance(o, x->fi->font, (int)ch->code);
+			if(!ch->mark && ch->advance <= 0)
+				ch->advance = g.right + 1;
+		}
 	}
 	else if(x->proportional)
 	{
@@ -280,7 +289,8 @@ int Text_LayoutCoreBidi(OpenBGI_t* o, RichState_t* rich, int32_t* outLines, cons
 				drawn = Bidi_Mirror(drawn); // a bracket in right-to-left text opens the other way
 			ch->space = cp[i] == 0x20 || cp[i] == 0x3000;
 			ch->breakable = !Bidi_IsRtlScript(cp[i]) && (ch->wide && cp[i] >= 0x2e80);
-			ch->natural = (uint8_t)!IsEastAsianWide(cp[i]);
+			ch->natural = (uint8_t)(!IsEastAsianWide(cp[i]) ||
+				(proportional && o->engine.profile->gen >= GEN_1_644 && o->text.textScaleRecip == 0));
 			ch->mark = ch->natural && cls == BIDI_NSM;
 			if(drawn == 0 || cls == BIDI_BN)
 			{ // an alef inside a lam-alef ligature, or an invisible character: nothing to draw

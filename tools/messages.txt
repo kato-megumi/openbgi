@@ -181,6 +181,10 @@ MSG_BAD_GRADIENT_TYPE	無効なグラデーションタイプ [ %d ] が指定�
 MSG_BAD_OUTPUT_RANGE	無効な出力範囲 [ %d, %d ] が指定されました	An invalid output range [ %d, %d ] was specified
 MSG_BAD_REF_RANGE	無効な参照範囲 [ %d, %d ] が指定されました	An invalid reference range [ %d, %d ] was specified
 MSG_BMP_INCOMPATIBLE	ビットマップ [ %d ] とビットマップ [ %d ] には互換性がありません	Bitmap [ %d ] and bitmap [ %d ] are incompatible
+MSG_BLUR_SRC_INVALID	参照元に指定されたビットマップ [ %d ] は無効です	The bitmap [ %d ] specified as the reference is invalid
+MSG_BLUR_DST_INVALID	生成先に指定されたビットマップ [ %d ] は無効です	The bitmap [ %d ] specified as the destination to create is invalid
+MSG_BLUR_BAD_RADIUS	無効な輪郭の幅 [ %d ] が指定されました	An invalid outline width [ %d ] was specified
+MSG_PIXEL_MODE_UNSUPPORTED	ピクセルモード [ 0x%X ] はサポートされていません	The pixel mode [ 0x%X ] is not supported
 MSG_BAD_SCALE	無効な伸縮倍率 [ %d ] が指定されました	An invalid scale factor [ %d ] was specified
 MSG_XFER_DST_INVALID	指定された転送先ビットマップ [ %d ] は無効です	The specified transfer destination bitmap [ %d ] is invalid
 MSG_XFER_SRC_INVALID	指定された転送元ビットマップ [ %d ] は無効です	The specified transfer source bitmap [ %d ] is invalid

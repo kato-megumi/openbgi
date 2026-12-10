@@ -175,7 +175,7 @@ hash to the table when it is wrong.
 | 1.501 | `66`, `80 06`, `80 07`, `80 EA`, `81 0A`, `91 1D`, `91 55`, `A0 23`. `91 1D` has the modes 0 to 2 only (0 to 4 from 1.521 on) |
 | 1.521 | `81` gets 11 opcodes (`0B..0F`, `14`, `1E`, `30`, `63`, `64`, `F2`); 23 more in `90`, `91`, `92` and `B0`; `80 3A` gives its result; what the row of 1.529 names, as far as not seen to differ |
 | 1.529 | `81 31`, `81 E9` and 9 more opcodes; `91 70` takes six values (five in 1.521); priorities 0 .. 0xFFFF; second database layout; the gap of proportionally placed text is the same for every glyph (`91 99`, from 1.521) |
-| 1.535 | The `D0` family (13 of its opcodes are in 1.530.4 already); `91 7B` takes five arguments (four before, six from 1.547); dynamic blocks from pools; clock can stop while inactive (`81 68`) |
+| 1.535 | The `D0` family (13 of its opcodes are in 1.530.4 already); `91 7B` takes five arguments (four before, six from 1.547); dynamic blocks from pools; clock can stop while inactive (`81 68`); `91 0D` selects natural width for variable-pitch fonts |
 | 1.547 | Kept script errors (`81 6A`, `81 6B`); a game's own pad keys (`81 1B`) |
 | 1.573 | `BURIKO ARC20` archives; CompressedBG version 2; `44`, `76`; the clock ignores jumps |
 | 1.588 | `64`, `65`, `E0`; `76` dropped; `D0 1C..1F` replaced; `60` copies overlapping ranges as if through a buffer (from build 1.584); a search through the folders (`80 24`, `80 25`) enters every folder beside the pattern's file part, where the builds before enter the folders the pattern matches (from build 1.584) |
@@ -420,21 +420,20 @@ that have no handler.
 | `77` (1.678 on) | The debugging window's counters read 0. No handler in the older generations |
 | `91 0A` (1.678 on) | A switch of the picture routines: answered, nothing changes. No handler in the older generations |
 | 1.678, 1.685 | 202 and 213 opcodes have no handler. The programs of Subarashiki Hibi 15th (1.685) use none of them |
-| `91 99` with 0 (1.667 on) | The original then places a glyph by the font's own widths. Here the glyphs get no gap |
 | Text mode of a boot program (1.653 on) | The original reads a UTF-8 string as UTF-8 in either mode. Here those builds start in UTF-8 text mode, which reads both; it is what the story text of Aokana EXTRA1 (UTF-8, no `81 00` call) needs. What the original's mode is for the text a program builds itself (`81 20` with mode 2, a character put by code) is not read: it follows the mode here |
 
 ## Text: two rules by version
 
 | Rule | Up to | From |
 |---|---|---|
-| Gap of a proportionally placed glyph (rich layout and its measure) | 1.494: by the glyph's ink width, wide for a narrow glyph (`Font_GapFor2`) | 1.529: glyph cell width divided by the divisor of `91 99`. The divisor is 6 until a program sets another (`Text_PropGap`) |
-| Width of a space in proportional text | 1.669: half the font size | 1.678: the font's own advance of the space |
+| Gap of a proportionally placed glyph (rich layout and its measure) | 1.494: by the glyph's ink width, wide for a narrow glyph (`Font_GapFor2`) | 1.529: glyph cell width divided by the divisor of `91 99`. The divisor is 6 until a program sets another; 0 selects the font's own advances |
+| Width of a space in proportional text with a nonzero divisor | 1.669: half the font size | 1.678: the font's own advance of the space |
 | Encoding of a string | 1.640: Shift-JIS | 1.653: judged by its bytes for every string (`TextSniff`). No byte above 0x7F: single bytes. Well-formed UTF-8: UTF-8. Else Shift-JIS |
 
-- A glyph's advance in proportional text is its ink width, plus the
-  gap, plus the character pitch. Half the gap lies before the ink.
-- The engines 1.529 to 1.662 were not read for the gap rule beyond
-  1.529 itself. 1.667 and 1.685 were read.
+- With a nonzero divisor a glyph's advance in proportional text is its
+  ink width plus the gap. Half the gap lies before the ink. With a zero
+  divisor the font's ABC bearings and advance are used where available.
+- The zero-divisor rule was read in 1.651, 1.667 and 1.685.
 - The space rule was read in 1.685 only. 1.678 gets it because it runs
   as 1.685 in everything not seen to differ. Earlier builds may have it.
 - OpenBGI judges a string from the character it is reading, not from

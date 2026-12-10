@@ -83,8 +83,11 @@ EM_JS(int, WasmJs_FontOpen, (const char* faceUtf8, int height, int width, int bo
 		desc = trial * 0.12;
 	}
 	var cell = asc + desc;
-	var px = height * trial / cell; // the font size whose cell is `height`
-	var ascent = height * asc / cell;
+	var characterHeight = height < 0;
+	if(characterHeight)
+		height = -height;
+	var px = characterHeight ? height : height * trial / cell;
+	var ascent = characterHeight ? Math.min(height * asc / trial, height * 7 / 8) : height * asc / cell;
 	ctx.font = style + px.toFixed(2) + 'px ' + family;
 	var adv = ctx.measureText('あ').width;
 	if(!(adv > 0))
@@ -262,12 +265,12 @@ static int FontEnumFaces(char* buf, int charset, int* outBytes)
 
 /* The glyph font: the face name (text encoding) goes to the page as
  * UTF-8, `height` and `width` in pixels, `bold` and `italic` as flags.
- * NULL for a height of 0 or less or when out of memory. */
+ * NULL for a height of 0 or when out of memory. */
 static OsFont_t* FontOpen(const char* face, int height, int width, int bold, int italic)
 {
 	char utf[0x200];
 	OsFont_t* f;
-	if(height <= 0)
+	if(height == 0)
 		return NULL;
 	f = (OsFont_t*)calloc(1, sizeof *f);
 	if(!f)
@@ -394,7 +397,7 @@ static int RendererEnumFaces(void* user, char* buf, int charset, int* bytes)
 
 static const OpenBGI_FontRenderer_t kRenderer = {sizeof(OpenBGI_FontRenderer_t), RendererOpen, RendererOpenMono, RendererClose, RendererRender,
 	RendererRenderMono, RendererAdvance, RendererAddFile, RendererAddMemory, RendererFaceExists, RendererFaceInstalled,
-	RendererEnumFaces, NULL};
+	RendererEnumFaces, NULL, NULL, NULL};
 
 // the engine draws with the page's canvas here
 const OpenBGI_FontRenderer_t* OS_FontRenderer(void)

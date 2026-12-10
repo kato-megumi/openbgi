@@ -110,10 +110,7 @@ static int Opcode_Gfx1_SetSizeLimitSelect(OpenBGI_t* o, Thread_t* t)
 }
 
 /* 91 0D (1.547 on): on →
- * When set, a variable-pitch face (one EnumFontFamiliesEx reports as
- * such) gets no half-width glyph advance adjustment in that build's glyph
- * renderer.  Stored only: the glyph renderer here takes its advances from
- * the font. */
+ * When set, variable-pitch faces are opened at their natural width. */
 static int Opcode_Gfx1_SetPropFontAdvance(OpenBGI_t* o, Thread_t* t)
 {
 	o->ops.propFontAdvance = (int)Thread_Pop(t);
@@ -121,18 +118,8 @@ static int Opcode_Gfx1_SetPropFontAdvance(OpenBGI_t* o, Thread_t* t)
 }
 
 /* 91 0E (1.529 on): face, sx, sy, dx, dy →
- * A per-face glyph correction of that build's font cache: the scales are
- * 16.16 in 1.0 .. 2.0, the offsets 16.16 as well, at most 1 - 1/s
- * (computed as 65536.0 - 2^32 / s in double and truncated, as the original
- * does; Sen no Hatou's ipl._bp passes an offset of 0x3333 with a scale of
- * 1.33).  An out-of-range scale or offset is a script error.  Stored only:
- * the glyph renderer here takes the faces as FreeType gives them. */
-typedef struct FaceAdjust
-{
-	char face[0x20];        // the face name
-	int32_t sx, sy, dx, dy; // scales and offsets (16.16)
-	struct FaceAdjust* next;
-} FaceAdjust_t;
+ * Register a per-face glyph correction. All-zero parameters select the
+ * original's automatic character-height mode. */
 
 static int Opcode_Gfx1_SetFaceAdjust(OpenBGI_t* o, Thread_t* t)
 {
@@ -141,19 +128,15 @@ static int Opcode_Gfx1_SetFaceAdjust(OpenBGI_t* o, Thread_t* t)
 	const char* face = (const char*)PopPtr(o, t);
 	FaceAdjust_t* a;
 	int32_t sxv;
-	if(sx == 0 && sy == 0 && dx == 0 && dy == 0)
-	{ // all zero clears the entry (1.588 on; 1.529 rejects it as a bad scale)
-		for(a = o->ops.faceAdjust; a; a = a->next)
-			if(strcmp(a->face, face) == 0)
-				a->sx = a->sy = a->dx = a->dy = 0;
-		return 0;
+	if(sx != 0 || sy != 0 || dx != 0 || dy != 0)
+	{
+		// from 1.588 a zero x scale stands for the y scale
+		if((sx != 0 && (sx < 0x10000 || sx > 0x20000)) || sy < 0x10000 || sy > 0x20000)
+			GFX_ERROR(o, t, MSG_BAD_FACE_SCALE, (unsigned)sx, (unsigned)sy);
+		sxv = sx ? sx : sy;
+		if(dx > (int32_t)(65536.0 - 4294967296.0 / sxv) || dy > (int32_t)(65536.0 - 4294967296.0 / sy))
+			GFX_ERROR(o, t, MSG_BAD_FACE_COORDS, (unsigned)dx, (unsigned)dy);
 	}
-	// from 1.588 a zero x scale stands for the y scale
-	if((sx != 0 && (sx < 0x10000 || sx > 0x20000)) || sy < 0x10000 || sy > 0x20000)
-		GFX_ERROR(o, t, MSG_BAD_FACE_SCALE, (unsigned)sx, (unsigned)sy);
-	sxv = sx ? sx : sy;
-	if(dx > (int32_t)(65536.0 - 4294967296.0 / sxv) || dy > (int32_t)(65536.0 - 4294967296.0 / sy))
-		GFX_ERROR(o, t, MSG_BAD_FACE_COORDS, (unsigned)dx, (unsigned)dy);
 	for(a = o->ops.faceAdjust; a; a = a->next)
 		if(strcmp(a->face, face) == 0)
 			break;
