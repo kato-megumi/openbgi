@@ -18,8 +18,10 @@ What OpenBGI is made of and the rules its parts keep.
   reads no clock, starts no thread and never blocks. Everything it
   needs of a system it asks its host for.
 - **No surprises for the player.** OpenBGI starts no other program for
-  a game. It does not write into a game that is an archive, a disc
-  image or a read-only folder.
+  a game, except the system's `ssh` when the game's path is an `ssh://`
+  one ([os_layer.md](os_layer.md#remote-paths)). It does not write into
+  a game that is an archive, a disc image, a read-only folder or on
+  another computer.
 - **No DRM circumvention.** A game protected by DRM is not supported
   and is not worked around.
 - **Few extensions.** OpenBGI's own instructions exist for what the
@@ -83,7 +85,7 @@ the tools rely on that.
 | `src/asm/`, `src/bpc/`, `src/scn/` | Assembler and disassembler; program decompiler and compiler; scenario decompiler and compiler |
 | `src/dbg/` | The debugger: `dbg.c` (window, run control, breakpoints), `dbgdraw.c`, `views/` (one file per view) |
 | `src/ui/` | The dialog toolkit: message box and script dialogs in the classic grey look |
-| `src/host/` | The hosts and platform back ends ([os_layer.md](os_layer.md)) |
+| `src/host/` | The hosts and platform back ends ([os_layer.md](os_layer.md)), the POSIX ones with the paths on other computers (`posix/sftp.c`) |
 | `src/movie/` | `ffmovie.c`: FFmpeg behind `openbgi_ffmovie.h` |
 | `src/tools/` | The command-line tools: `tools.c` (dispatch, help), `bgidump.c`, `bgipack.c`, `bgiscn.c`, `bpasm.c`, `dump/` (one file per kind of entry) |
 | `tools/` | What the build runs: `mkmsg.py` (messages), `mkpack.py` (launcher sources), `mkembfonts.py`, `mkicon.py`, `mkffmpeg.py`, `mkfreetype.py`, `pkgconfig.py`, `mkmacapp.py`, the `check*.py` scripts, `retrofront.c`, the stand-in headers (`win32stub/`, `macstub/`, `wasmstub/`), `wasm/` (the asset server and page) |

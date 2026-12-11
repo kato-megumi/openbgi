@@ -22,7 +22,7 @@ Writing a host of your own without this layer:
 | `src/host/os_gl.c`, `os_glhook.c` | The picture shown through OpenGL, and the shader files it can be scaled with ([below](#the-picture-through-opengl)) |
 | `src/host/os_preview.c` | The launcher's jobs and first pictures, on two threads ([launcher.md](launcher.md)) |
 | `src/host/os_pads.c` | Device reports into the engine's pad state, the same on every system |
-| `src/host/posix/` | Linux; also built for Haiku, Android and the test host, and its system files for macOS |
+| `src/host/posix/` | Linux; also built for Haiku, Android and the test host, and its system files for macOS. `sftp.c` is the remote paths ([below](#remote-paths)) |
 | `src/host/haiku/` | Haiku's sound and pointer services (the only C++ in the tree) |
 | `src/host/macos/` | macOS: the application, the window, Metal, the boxes and pickers (the only Objective-C in the tree) |
 | `src/host/headless/` | A back end without a display: Android's command line and the test host |
@@ -95,6 +95,37 @@ repeat and "system" flags), `OpenBGI_Button`, `OpenBGI_Wheel`,
 `OpenBGI_Touch`, `OpenBGI_TouchScale` - or, from a back end that says
 its surface, `OpenBGI_SetSurface` and `OpenBGI_SurfaceTouch`. The
 engine keeps the key state itself.
+
+## Remote paths
+
+A native path of the form `ssh://[user@]host[:port]/path` (or `sftp://`)
+is a place on another computer: a game's folder, an archive or a patch,
+read only. They are the POSIX back ends' (`BGI_REMOTE` in `os.h`; not the
+browser's, not Windows' yet). The core knows nothing of them: it sees native
+paths, and `src/host/os_files.c` hands those of this form to `OS_Remote*`
+(`os.h`) instead of `OS_Native*` - stat, list, open, `OS_NativeAbsolute` -
+so that the volume layer (`src/fs/voldir.c`, `zip.c`, `iso.c`) reads a remote
+folder, zip archive or disc image as it does a local one. A remote folder
+is never written to, so the engine plays it as a folder that cannot be
+written to (`Boot_EnterFolder`: saves go to the user's data folder).
+
+`src/host/posix/sftp.c` does it with the system's `ssh`: it starts
+`ssh -s [-p port] -- [user@]host sftp` with pipes for the standard input
+and output and speaks SFTP version 3 over them (the same protocol as
+`sftp` and `sshfs`). No library is added, and the user's keys, agent and
+`~/.ssh/config` are used as they are; `BGI_SSH` names another program for
+tests and special cases.
+
+| Part | What it does |
+|---|---|
+| Names | `OS_RemoteAbsolute` makes the one form of a path (`ssh://`, "%xx" decoded, no "//" or final "/"); the names joined to it later are not decoded. A user, host or port that `ssh` could take for an option, and a password in the address, are refused before anything is started |
+| Sessions | One for each user, host and port (8 at most), started when first used, ended with the program, started again once when cut, never again after one that could not be made. A session is held by one thread at a time; the engine's callbacks of a listing run with it free |
+| Listing | `OPENDIR` / `READDIR`: a link is followed (`STAT`), what is neither file nor folder is left out. The kind, size and time of every entry are kept, so that the engine's `stat` of each file after the listing needs no round trip |
+| Reading | A file is read in blocks of 32 KB, 16 requests in flight, so that the speed does not depend on the round trip; each open file keeps 128 KB that it read ahead for the many small reads of an archive's headers. A file whose session was made again is opened again from its path |
+
+`tests/sftp.c` runs all of it against the system's own `sftp-server`
+(`BGI_SSH` names a script that starts it): no network and no `sshd` are
+needed. It is skipped where there is no such server.
 
 ## Fitting the window to its screen
 

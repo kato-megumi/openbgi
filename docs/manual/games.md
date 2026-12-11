@@ -9,6 +9,7 @@ How OpenBGI finds your games and starts them.
 | The game's installed folder (it holds `system.arc`, `sysprg.arc`, ...) | the folder |
 | A `.zip` archive of that folder | the archive, without unpacking it |
 | An `.iso` image of the game's disc | the image, without mounting it |
+| Any of these on another computer | the same, read over `ssh` ([command-line.md](command-line.md#a-game-on-another-computer)); macOS, Linux and Haiku, from the command line |
 
 - A `.zip` or `.iso` is only read. What the game writes goes to your
   data folder ([files.md](files.md)).

@@ -13,6 +13,10 @@
  * with OS_NativeSeek).  On the page (BGI_WASM) the native paths are the
  * game's own: a native file is read through the game's files and none is
  * written, as the back end's OS_ReadNativeFile and OS_WriteNativeFile do.
+ * Where there are remote paths (BGI_REMOTE, os.h) a native path that is
+ * one - "ssh://host/path" - goes to OS_Remote* instead: its files are
+ * streams of a third kind, it cannot be made, written or removed, and its
+ * folders are listed over the connection.
  */
 #include "host/os.h"
 #include "host/os_common.h"
@@ -25,10 +29,11 @@
 
 typedef struct HostStream
 {
-	OsFile_t* os;  // a game file; NULL for a native one
-	FILE* fp;      // a native file; NULL for a game one
-	uint64_t size; // fp's size: what it had when opened, or the end of what was written since
-	uint64_t pos;  // fp's position
+	OsFile_t* os;            // a game file; NULL for a native one
+	FILE* fp;                // a native file; NULL for a game one
+	struct OsRemoteFile* rf; // a file on another computer (os.h, OS_Remote*; only where BGI_REMOTE says there are); NULL for the others
+	uint64_t size;           // fp's or rf's size: what it had when opened, or the end of what was written since
+	uint64_t pos;            // fp's or rf's position
 } HostStream_t;
 
 static HostStream_t* NewStream(OsFile_t* os, FILE* fp, uint64_t size)
@@ -50,6 +55,25 @@ static HostStream_t* NewStream(OsFile_t* os, FILE* fp, uint64_t size)
 	s->size = size;
 	return s;
 }
+
+#ifdef BGI_REMOTE
+// a stream of a file on another computer, which it takes over (closed when there is no memory)
+static HostStream_t* NewRemoteStream(OsRemoteFile_t* rf, uint64_t size)
+{
+	HostStream_t* s;
+	if(!rf)
+		return NULL;
+	s = (HostStream_t*)calloc(1, sizeof *s);
+	if(!s)
+	{
+		OS_RemoteClose(rf);
+		return NULL;
+	}
+	s->rf = rf;
+	s->size = size;
+	return s;
+}
+#endif
 
 static void* FilesOpen(void* user, const char* path, int mode)
 {
@@ -73,6 +97,10 @@ static void FilesClose(void* user, void* f)
 		OS_FileClose(s->os);
 	if(s->fp)
 		fclose(s->fp);
+#ifdef BGI_REMOTE
+	if(s->rf)
+		OS_RemoteClose(s->rf);
+#endif
 	free(s);
 }
 
@@ -83,6 +111,14 @@ static uint32_t FilesRead(void* user, void* f, void* buf, uint32_t n)
 	BGI_UNUSED(user);
 	if(s->os)
 		return OS_FileRead(s->os, buf, n);
+#ifdef BGI_REMOTE
+	if(s->rf)
+	{
+		got = OS_RemoteRead(s->rf, buf, n);
+		s->pos += got;
+		return got;
+	}
+#endif
 	got = (uint32_t)fread(buf, 1, n, s->fp);
 	s->pos += got;
 	return got;
@@ -95,6 +131,8 @@ static uint32_t FilesWrite(void* user, void* f, const void* buf, uint32_t n)
 	BGI_UNUSED(user);
 	if(s->os)
 		return OS_FileWrite(s->os, buf, n);
+	if(!s->fp) // (a file on another computer is read only)
+		return 0;
 	put = (uint32_t)fwrite(buf, 1, n, s->fp);
 	s->pos += put;
 	if(s->pos > s->size)
@@ -108,6 +146,13 @@ static int FilesSeek(void* user, void* f, uint64_t pos)
 	BGI_UNUSED(user);
 	if(s->os)
 		return pos <= 0xffffffffu && OS_FileSeek(s->os, (uint32_t)pos);
+#ifdef BGI_REMOTE
+	if(s->rf)
+	{
+		s->pos = pos;
+		return OS_RemoteSeek(s->rf, pos);
+	}
+#endif
 	if(!OS_NativeSeek(s->fp, pos))
 		return 0;
 	s->pos = pos;
@@ -253,6 +298,13 @@ static void* FilesNativeOpen(void* user, const char* path, int mode)
 #if defined(BGI_WASM)
 	return mode == OPENBGI_OPEN_READ ? NewStream(OS_FileOpenRead(path), NULL, 0) : NULL;
 #else
+#ifdef BGI_REMOTE
+	if(OS_RemoteIsPath(path))
+	{
+		uint64_t size = 0;
+		return mode == OPENBGI_OPEN_READ ? NewRemoteStream(OS_RemoteOpen(path, &size), size) : NULL;
+	}
+#endif
 	if(mode == OPENBGI_OPEN_READ)
 	{
 		OsNativeStat_t st;
@@ -269,12 +321,20 @@ static void* FilesNativeOpen(void* user, const char* path, int mode)
 static int FilesNativeStat(void* user, const char* path, OpenBGI_NativeStat_t* out)
 {
 	BGI_UNUSED(user);
+#ifdef BGI_REMOTE
+	if(OS_RemoteIsPath(path))
+		return OS_RemoteStat(path, out);
+#endif
 	return OS_NativeStat(path, out);
 }
 
 static int FilesNativeWritable(void* user, const char* path)
 {
 	BGI_UNUSED(user);
+#ifdef BGI_REMOTE
+	if(OS_RemoteIsPath(path))
+		return 0;
+#endif
 	return OS_NativeWritable(path);
 }
 
@@ -287,24 +347,44 @@ static uint32_t FilesNativeRoots(void* user, char* buf, uint32_t n)
 static int FilesNativeMkdir(void* user, const char* path)
 {
 	BGI_UNUSED(user);
+#ifdef BGI_REMOTE
+	if(OS_RemoteIsPath(path))
+		return 0;
+#endif
 	return OS_NativeMkdir(path);
 }
 
 static int FilesNativeRemove(void* user, const char* path)
 {
 	BGI_UNUSED(user);
+#ifdef BGI_REMOTE
+	if(OS_RemoteIsPath(path))
+		return 0;
+#endif
 	return OS_NativeRemove(path);
 }
 
 static int FilesNativeList(void* user, const char* dir, void (*fn)(void* ctx, const char* name, int isDir), void* ctx)
 {
 	BGI_UNUSED(user);
+#ifdef BGI_REMOTE
+	if(OS_RemoteIsPath(dir))
+		return OS_RemoteList(dir, fn, ctx);
+#endif
 	return OS_NativeList(dir, fn, ctx);
 }
 
 static void FilesNativeAbsolute(void* user, const char* path, char* out, size_t n)
 {
 	BGI_UNUSED(user);
+#ifdef BGI_REMOTE
+	if(OS_RemoteIsPath(path))
+	{
+		if(!OS_RemoteAbsolute(path, out, n))
+			fprintf(stderr, "openbgi: %s: not an address that can be used (ssh://[user@]host[:port]/path, no password in it)\n", path);
+		return;
+	}
+#endif
 	OS_NativeAbsolute(path, out, n);
 }
 

@@ -3,8 +3,10 @@
     openbgi [OPTIONS] [GAME [the game's own arguments]]
 
 GAME is a game's folder, a `.zip` or `.iso` of one, or any file in the
-game's folder. Without GAME, OpenBGI plays the game in the current
-folder, or shows the launcher when there is none.
+game's folder; on macOS, Linux and Haiku also such a folder or archive
+on another computer, as `ssh://host/path` ([below](#a-game-on-another-computer)).
+Without GAME, OpenBGI plays the game in the current folder, or shows the
+launcher when there is none.
 
 On Windows, use `openbgi.com` in a console to see the output.
 
@@ -26,6 +28,38 @@ On Windows, use `openbgi.com` in a console to see the output.
 | `--child-windows=host` | Child windows as windows of their own, where the system has them (Windows, Linux). They do not follow the desktop's scale or a resized window |
 | `--stand-in-font=gothic` / `mincho` / `auto` | Which built-in font replaces a font that is not installed |
 | `--own-pad-keys=on` / `off` | Use or ignore the pad keys a game sets itself |
+
+## A game on another computer
+
+GAME, and the file of `--patch=`, can be a path on a computer you reach
+with `ssh`: a game's folder, a `.zip` or an `.iso`.
+
+    openbgi ssh://me@nas.local/home/me/games/Tayutama
+    openbgi ssh://nas.local:2222/~/games/Tayutama.zip
+    openbgi "ssh://nas.local/games/My%20Game"
+
+The form is `ssh://[user@]host[:port]/path` (`sftp://` is the same). The
+path begins with `/`; `/~/` is the user's home folder on that computer
+(`ssh://host/~/games`). A space or other odd character is written `%20`,
+`%23` ... or the whole address is put in quotes.
+
+- The game is only read: it is played like a folder that cannot be
+  written to, and what it writes goes to your data folder
+  ([files.md](files.md)). Nothing is written to the other computer.
+- OpenBGI starts your own `ssh` program (`ssh -s host sftp`) when such a
+  path is used, and never otherwise. The other computer needs an SFTP
+  server, which an ordinary `sshd` has. Your keys, your agent,
+  `~/.ssh/config` and `known_hosts` are used as they are, so a host that
+  `ssh host` reaches is reached by OpenBGI. A password or a question about
+  a new host is asked on the terminal OpenBGI was started from; started
+  from an icon, there is none, so use a key or the agent.
+- The folders are listed once at the start and the files are read as the
+  game asks for them, a few blocks at a time. Over a slow connection copy
+  the game first (`rsync -a host:/path/game/ ~/games/game/`).
+- If the connection is lost, OpenBGI starts it again once; a connection
+  that cannot be made is not tried again until the next start.
+- The launcher does not list such games; start them from the command
+  line. The Windows program and the browser's do not take these paths.
 
 ## Compatibility
 
@@ -77,6 +111,7 @@ the same folder.
 
 | Variable | Meaning |
 |---|---|
+| `BGI_SSH` | The program to start for an `ssh://` path in place of `ssh`; it gets the same arguments |
 | `BGI_LANG` | `en` or `ja`, as `--lang=` |
 | `BGI_GAMES` | An `openbgi.json` to use, as `--games=` |
 | `BGI_ENGINE` | An engine profile, as `--engine=` |

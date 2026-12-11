@@ -25,6 +25,7 @@ What OpenBGI writes, and where.
 | From its folder, and the folder can be written | Into the game's folder, exactly as the original program does |
 | From a `.zip` or an `.iso` | `games/<name of the archive>/` in your data folder |
 | From a folder that cannot be written, with `--overlay`, or with a patch | `games/<name of the folder>/` in your data folder |
+| From an `ssh://` path ([command-line.md](command-line.md#a-game-on-another-computer)) | `games/<name of the folder or archive>/` in your data folder |
 
 - A file in `games/<name>/` wins over the game's file of the same name.
 - OpenBGI may add a folder `.openbgi/` beside the saves (a cache, and

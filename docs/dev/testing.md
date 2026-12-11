@@ -21,6 +21,7 @@ A change should pass `make test`, `make check`, `make check-core` and
 The unit tests cover: the assembler and the compilers, the codecs
 (DSC, CompressedBG, BW sound, BF_Movie), the blitters against
 reference pictures, archives, zip and disc images, the file layer,
+the remote `ssh://` paths (against the system's `sftp-server`),
 game detection, fonts and the text engine, the VM's base instructions
 and OpenBGI's own, the sound library, input mapping (touch, pad), the
 dump and pack tools, the host tables, the Win32 string conversions,

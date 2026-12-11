@@ -183,6 +183,39 @@ int OS_NativeRemove(const char* path);
 int OS_NativeList(const char* dir, OsNativeListFn fn, void* ctx);
 int OS_NativeSeek(FILE* f, uint64_t pos);
 void OS_NativeAbsolute(const char* path, char* out, size_t n);
+/* Remote paths: "ssh://[user@]host[:port]/path" (or "sftp://"), where a
+ * game, an archive or a patch is on another computer (src/host/posix/sftp.c,
+ * which starts the system's ssh program for the SFTP protocol; the POSIX
+ * back ends say BGI_REMOTE, the browser's does not).  They are native paths
+ * for the host's table of files (src/host/os_files.c), which hands every
+ * one of them to the calls below instead of the OS_Native* ones, and they
+ * are read only: nothing is written over the connection.
+ * OS_RemoteIsPath tells such a path from any other.  OS_RemoteAbsolute is
+ * OS_NativeAbsolute for one: the scheme as "ssh://", "%xx" in the path
+ * turned into bytes, "//" and the "/" at the end taken away (0 and the path
+ * as it is when it is no remote path or names no usable server).  The path
+ * on the server begins with '/'; "/~/dir" is below the user's home folder.
+ * Of a path as OS_RemoteAbsolute made it (the names joined to it are
+ * not coded): OS_RemoteStat and OS_RemoteList are OS_NativeStat and
+ * OS_NativeList (a link is followed, and OS_RemoteList calls `fn` with the
+ * connection free); OS_RemoteOpen opens a file for reading, *size its size;
+ * OS_RemoteRead reads at the file's position (fewer bytes at its end,
+ * none when the connection fails), OS_RemoteSeek sets it.  The sessions
+ * end with the program; OS_RemoteShutdown ends them earlier.  `BGI_SSH`
+ * in the environment names another program than "ssh" to start. */
+#if defined(BGI_POSIX) && !defined(BGI_WASM)
+#define BGI_REMOTE 1
+typedef struct OsRemoteFile OsRemoteFile_t;
+int OS_RemoteIsPath(const char* path);
+int OS_RemoteAbsolute(const char* path, char* out, size_t n);
+int OS_RemoteStat(const char* path, OsNativeStat_t* out);
+int OS_RemoteList(const char* dir, OsNativeListFn fn, void* ctx);
+OsRemoteFile_t* OS_RemoteOpen(const char* path, uint64_t* size);
+uint32_t OS_RemoteRead(OsRemoteFile_t* f, void* buf, uint32_t n);
+int OS_RemoteSeek(OsRemoteFile_t* f, uint64_t pos);
+void OS_RemoteClose(OsRemoteFile_t* f);
+void OS_RemoteShutdown(void);
+#endif
 /* Run fn(0, ctx) .. fn(n - 1, ctx) and return how many of them returned
  * non-zero: in n child processes at once where the system can fork (each
  * child has the parent's memory as it was and its own afterwards, so the

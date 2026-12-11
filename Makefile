@@ -1089,7 +1089,7 @@ ifeq ($(PLATFORM),win32)
   RETRO_LINK      := -shared -static-libgcc
   RETRO_SYSLIBS   := -lshell32 -ladvapi32 -lole32 -luuid -lbcrypt -lwinmm
 else
-  RETRO_HOST_SRC  := $(patsubst %,src/host/posix/%.c,files native registry process pipeproc paths time thread)
+  RETRO_HOST_SRC  := $(patsubst %,src/host/posix/%.c,files native registry process pipeproc paths time thread sftp)
   # (-Bsymbolic: ffmpeg's assembly code refers to its own data directly)
   # (Android: pages of 16 KB on the devices that have them)
   RETRO_LINK      := -shared -Wl,-soname,$(RETRO_NAME) -Wl,--exclude-libs,ALL -Wl,-Bsymbolic -Wl,--no-undefined \
