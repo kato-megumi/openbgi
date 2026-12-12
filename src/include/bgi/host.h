@@ -41,6 +41,7 @@ typedef struct HostFind HostFind_t;
 HostFile_t* Host_FileOpen(OpenBGI_t* o, const char* path, int mode); // OPENBGI_OPEN_*
 void Host_FileClose(OpenBGI_t* o, HostFile_t* f);                    // accepts NULL; a native stream too
 uint32_t Host_FileRead(OpenBGI_t* o, HostFile_t* f, void* buf, uint32_t n);
+uint32_t Host_FileReadWorker(OpenBGI_t* o, HostFile_t* f, void* buf, uint32_t n); // untracked; host must support worker reads
 uint32_t Host_FileWrite(OpenBGI_t* o, HostFile_t* f, const void* buf, uint32_t n);
 int Host_FileSeek(OpenBGI_t* o, HostFile_t* f, uint64_t pos);
 uint64_t Host_FileSize(OpenBGI_t* o, HostFile_t* f);

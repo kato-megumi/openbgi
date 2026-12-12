@@ -708,6 +708,50 @@ static void TestArc(OpenBGI_t* o)
 	// a second archive name opens a new node in the chain; a missing file is ARC_ERR_OPEN
 	CHECK(ArcMgr_Read(o, mgr, NULL, "bin/does_not_exist.arc", "x") == ARC_ERR_OPEN);
 	CHECK(ArcMgr_Exists(o, mgr, path, "first.dat")); // the first node still answers
+	{
+		ArcStream_t stream;
+		uint32_t saved = mgr->entries[0].offset;
+		mgr->entries[0].offset = UINT32_MAX;
+		CHECK(!ArcStream_Open(o, mgr, &stream, path, "first.dat"));
+		mgr->entries[0].offset = saved;
+	}
+	{
+		ArcStream_t stream;
+		uint8_t buf[128];
+		CHECK(!ArcStream_Open(o, mgr, &stream, path, "missing"));
+		CHECK(ArcStream_Open(o, mgr, &stream, path, "FIRST.DAT"));
+		CHECK(stream.size == 100);
+		CHECK(ArcStream_Read(&stream, buf, 20) == 20 && memcmp(buf, data, 20) == 0);
+		CHECK(ArcStream_Seek(&stream, 90));
+		CHECK(!ArcStream_Seek(&stream, 101));
+		CHECK(ArcStream_Read(&stream, buf, sizeof buf) == 10 && memcmp(buf, data + 90, 10) == 0);
+		CHECK(ArcStream_Read(&stream, buf, 1) == 0);
+		CHECK(ArcStream_Seek(&stream, 100));
+		CHECK(ArcStream_Seek(&stream, 0));
+		CHECK(ArcMgr_Reset(o, mgr, path) == 0);
+		CHECK(ArcStream_ReadWorker(&stream, buf, 10) == 10 && memcmp(buf, data, 10) == 0);
+		ArcStream_Close(&stream);
+	}
+	{
+		FileSet_t* list = FileSetList_New();
+		ArcStream_t stream;
+		char* members[] = {"missing.arc", "test_codec_tmp.arc", NULL};
+		uint8_t buf[4];
+		CHECK(FileSetList_SetName(o, list, "virtual.arc"));
+		CHECK(FileSetList_SetList(o, list, members));
+		CHECK(ArcMgr_Register(mgr, list));
+		int opened = ArcStream_Open(o, mgr, &stream, "bin\\virtual.arc", "second");
+		CHECK(opened);
+		FileSet_Delete(o, mgr);
+		mgr = NULL;
+		if(opened)
+		{
+			CHECK(ArcStream_ReadWorker(&stream, buf, sizeof buf) == 1 && buf[0] == data[100]);
+			CHECK(ArcStream_Seek(&stream, 0));
+			CHECK(ArcStream_Read(&stream, buf, 1) == 1 && buf[0] == data[100]);
+			ArcStream_Close(&stream);
+		}
+	}
 	FileSet_Delete(o, mgr);
 	free(data);
 	remove(path);

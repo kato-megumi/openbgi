@@ -119,6 +119,19 @@ uint32_t ArcMgr_SizeOf(OpenBGI_t* o, FileSet_t* mgr, const char* arc, const char
 int ArcMgr_Register(FileSet_t* mgr, FileSet_t* other);                                                                              // append; 1 when taken over, 0 when a node of that name exists
 uint32_t ArcMgr_Reset(OpenBGI_t* o, FileSet_t* mgr, const char* arc);                                                               // "81 3C": the archive's index is read again on its next use; 0, or ARC_ERR_OPEN when no node is or can become it
 
+/* An entry stream owns its file independently of the manager and its index.
+ * Open on the engine thread; thereafter only the stream and its file are used. */
+typedef struct ArcStream
+{
+	FsFile_t* file;
+	uint32_t start, size, pos;
+} ArcStream_t;
+int ArcStream_Open(OpenBGI_t* o, FileSet_t* mgr, ArcStream_t* stream, const char* arc, const char* name);
+uint32_t ArcStream_Read(ArcStream_t* stream, void* buf, uint32_t size);
+uint32_t ArcStream_ReadWorker(ArcStream_t* stream, void* buf, uint32_t size); // untracked, exclusive stream only
+int ArcStream_Seek(ArcStream_t* stream, uint32_t pos);
+void ArcStream_Close(ArcStream_t* stream);
+
 FileSet_t* FileSetList_New(void);                                      // an empty list archive
 int FileSetList_SetName(OpenBGI_t* o, FileSet_t* s, const char* name); // the pseudo archive name; 0 for NULL
 int FileSetList_SetList(OpenBGI_t* o, FileSet_t* s, char** names);     // NULL-terminated, copied; 0 for NULL or empty

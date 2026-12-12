@@ -54,6 +54,7 @@ FsFile_t* Fs_FileCreate(OpenBGI_t* o, const char* path);
 FsFile_t* Fs_FileOpenWrite(OpenBGI_t* o, const char* path);
 void Fs_FileClose(FsFile_t* f); // accepts NULL
 uint32_t Fs_FileRead(FsFile_t* f, void* buf, uint32_t n);
+uint32_t Fs_FileReadWorker(FsFile_t* f, void* buf, uint32_t n); // untracked; exclusive stream and thread-safe host required
 uint32_t Fs_FileWrite(FsFile_t* f, const void* buf, uint32_t n); // 0 for a file of the archive (opened for reading)
 int Fs_FileSeek(FsFile_t* f, uint32_t pos);
 uint32_t Fs_FileSize(FsFile_t* f);

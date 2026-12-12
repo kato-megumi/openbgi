@@ -116,6 +116,11 @@ static int FileRead(void* ctx, uint8_t* buf, int n)
 	return n > 0 ? (int)Fs_FileRead((FsFile_t*)ctx, buf, (uint32_t)n) : 0;
 }
 
+static int FileReadWorker(void* ctx, uint8_t* buf, int n)
+{
+	return n > 0 ? (int)Fs_FileReadWorker((FsFile_t*)ctx, buf, (uint32_t)n) : 0;
+}
+
 static int FileSeek(void* ctx, int64_t pos)
 {
 	return pos >= 0 && pos <= 0xffffffff && Fs_FileSeek((FsFile_t*)ctx, (uint32_t)pos);
@@ -126,60 +131,25 @@ static void FileClose(void* ctx)
 	Fs_FileClose((FsFile_t*)ctx);
 }
 
-/* The movie's source for the decoder, an entry of a game archive: read from the archive manager in
- * chunks (every ArcMgr_ReadRange opens the archive), so that a movie in an archive is played where it
- * lies, without being taken out. */
-#define ARC_CHUNK 0x10000
-typedef struct ArcSrc
-{
-	OpenBGI_t* o;
-	char arc[0x104];
-	char name[0x100];
-	uint32_t size;   // the entry's stored size
-	uint32_t pos;    // the read position
-	uint32_t bufOff; // where the bytes of buf start
-	uint32_t bufLen; // how many of them there are
-	uint8_t buf[ARC_CHUNK];
-} ArcSrc_t;
-
+/* The archive source owns an independent file and no archive-manager state. */
 static int ArcFileRead(void* ctx, uint8_t* out, int n)
 {
-	ArcSrc_t* a = (ArcSrc_t*)ctx;
-	int got = 0;
-	while(n > 0 && a->pos < a->size)
-	{
-		uint32_t in;
-		if(a->pos < a->bufOff || a->pos >= a->bufOff + a->bufLen)
-		{
-			uint32_t want = a->size - a->pos < ARC_CHUNK ? a->size - a->pos : ARC_CHUNK;
-			a->bufLen = 0;
-			if(ArcMgr_ReadRange(a->o, a->o->files.arcMgr, a->buf, a->arc, a->name, a->pos, want) != want)
-				break;
-			a->bufOff = a->pos;
-			a->bufLen = want;
-		}
-		in = a->bufOff + a->bufLen - a->pos;
-		if(in > (uint32_t)n)
-			in = (uint32_t)n;
-		memcpy(out + got, a->buf + (a->pos - a->bufOff), in);
-		a->pos += in;
-		got += (int)in;
-		n -= (int)in;
-	}
-	return got;
+	return n > 0 ? (int)ArcStream_Read((ArcStream_t*)ctx, out, (uint32_t)n) : 0;
+}
+
+static int ArcFileReadWorker(void* ctx, uint8_t* out, int n)
+{
+	return n > 0 ? (int)ArcStream_ReadWorker((ArcStream_t*)ctx, out, (uint32_t)n) : 0;
 }
 
 static int ArcFileSeek(void* ctx, int64_t pos)
 {
-	ArcSrc_t* a = (ArcSrc_t*)ctx;
-	if(pos < 0 || pos > (int64_t)a->size)
-		return 0;
-	a->pos = (uint32_t)pos;
-	return 1;
+	return pos >= 0 && pos <= 0xffffffff && ArcStream_Seek((ArcStream_t*)ctx, (uint32_t)pos);
 }
 
 static void ArcFileClose(void* ctx)
 {
+	ArcStream_Close((ArcStream_t*)ctx);
 	free(ctx);
 }
 
@@ -248,6 +218,7 @@ int MovieFx_Start(OpenBGI_t* o, const char* path, int x, int y, int w, int h, in
 	file.size = sizeof file;
 	file.ctx = f;
 	file.read = FileRead;
+	file.readWorker = FileReadWorker;
 	file.seek = FileSeek;
 	file.length = Fs_FileSize(f);
 	return StartWith(o, &file, FileClose, path, x, y, w, h, volume, lengthMs);
@@ -258,27 +229,30 @@ int MovieFx_Start(OpenBGI_t* o, const char* path, int x, int y, int w, int h, in
 int MovieFx_StartEntry(OpenBGI_t* o, const char* arc, const char* name, int x, int y, int w, int h, int32_t volume, int32_t* lengthMs)
 {
 	OpenBGI_MovieFile_t file;
-	ArcSrc_t* a;
-	uint32_t size;
+	ArcStream_t* a;
 	MovieFx_Stop(o);
 	if(!SizeOk(w, h) || !Host_HasDecoder(o) || !o->files.arcMgr)
 		return 0;
-	size = ArcMgr_SizeOf(o, o->files.arcMgr, arc, name);
-	if(size == 0 || size >= 0x80000000u) // (an ARC_ERR_* is 0x80000000 and up)
-		return 0;
-	a = (ArcSrc_t*)calloc(1, sizeof *a);
+	a = (ArcStream_t*)malloc(sizeof *a);
 	if(!a)
 		return 0;
-	a->o = o;
-	a->size = size;
-	snprintf(a->arc, sizeof a->arc, "%s", arc);
-	snprintf(a->name, sizeof a->name, "%s", name);
+	if(!ArcStream_Open(o, o->files.arcMgr, a, arc, name))
+	{
+		free(a);
+		return 0;
+	}
+	if(!a->size || a->size >= 0x80000000u)
+	{
+		ArcFileClose(a);
+		return 0;
+	}
 	memset(&file, 0, sizeof file);
 	file.size = sizeof file;
 	file.ctx = a;
 	file.read = ArcFileRead;
+	file.readWorker = ArcFileReadWorker;
 	file.seek = ArcFileSeek;
-	file.length = size;
+	file.length = a->size;
 	return StartWith(o, &file, ArcFileClose, name, x, y, w, h, volume, lengthMs);
 }
 

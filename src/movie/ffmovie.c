@@ -31,11 +31,13 @@
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 #define FF_FRAMES    4                        // pictures held for the caller to take
@@ -84,6 +86,12 @@ typedef struct FfMovie
 	int64_t vStart;    // the first picture's time stamp (the stream's time base)
 	int haveStart;     // it is known
 	int vSent, vEnded; // the decoder was told the stream is over / gave its last picture
+#ifdef __ANDROID__
+	Queue_t replay;       // packets since the latest keyframe, bounded by FF_QUEUE_MAX
+	AVPacket* pending;    // packet not accepted yet
+	int mediacodec, replaying, replayUsable, pendingPacket, skipReplay;
+	int64_t hwFrames, lastPts;
+#endif
 
 	// the sound
 	int aStream; // -1 without
@@ -212,6 +220,36 @@ static int NextPacket(FfMovie_t* m, int video)
 	}
 	return 0;
 }
+#ifdef __ANDROID__
+static AVCodecContext* OpenSoftwareDecoder(const AVStream* st);
+
+/* Replay the compressed video only; audio and the demuxer's position stay
+ * untouched.  Frames already delivered to the caller are discarded. */
+static int Picture_Fallback(FfMovie_t* m, const char* reason)
+{
+	AVCodecContext* software;
+	if(!m->replayUsable || (m->hwFrames && m->lastPts == AV_NOPTS_VALUE))
+	{
+		fprintf(stderr, "ffmovie: MediaCodec %s; cannot safely replay this video\n", reason);
+		return 0;
+	}
+	software = OpenSoftwareDecoder(m->fmt->streams[m->vStream]);
+	fprintf(stderr, "ffmovie: MediaCodec %s; %s", reason, software ? "switching to " : "software decoder unavailable\n");
+	if(software)
+		fprintf(stderr, "%s\n", software->codec->name);
+	if(!software)
+		return 0;
+	avcodec_free_context(&m->vdec);
+	m->vdec = software;
+	m->mediacodec = 0;
+	m->replaying = 1;
+	av_packet_unref(m->pending);
+	m->pendingPacket = 0; // a rejected packet is already in the replay queue
+	m->skipReplay = m->hwFrames > 0;
+	m->vSent = 0;
+	return 1;
+}
+#endif
 
 // ---- the pictures -------------------------------------------------------------------------------
 
@@ -249,12 +287,15 @@ static int Picture_Put(FfMovie_t* m)
 	Picture_t* p = &m->pic[(m->oldest + m->held) % FF_FRAMES];
 	uint8_t* out[4] = {NULL, NULL, NULL, NULL};
 	int pitch[4] = {0, 0, 0, 0};
+	if(!f->data[0] || !sws_isSupportedInput((enum AVPixelFormat)f->format))
+		return 0;
 	m->sws = sws_getCachedContext(m->sws, f->width, f->height, (enum AVPixelFormat)f->format, m->w, m->h, AV_PIX_FMT_BGRA, SWS_BICUBIC, NULL, NULL, NULL);
 	if(!m->sws)
 		return 0;
 	out[0] = p->pixels;
 	pitch[0] = m->w * 4;
-	sws_scale(m->sws, (const uint8_t* const*)f->data, f->linesize, 0, f->height, out, pitch);
+	if(sws_scale(m->sws, (const uint8_t* const*)f->data, f->linesize, 0, f->height, out, pitch) <= 0)
+		return 0;
 	p->index = Picture_Number(m, f->best_effort_timestamp);
 	m->count = p->index + 1;
 	m->held++;
@@ -269,27 +310,144 @@ static int Picture_Decode(FfMovie_t* m)
 	while(!m->vEnded)
 	{
 		int r = avcodec_receive_frame(m->vdec, m->frame);
+#ifdef __ANDROID__
+		int retry = 0;
+#endif
 		if(r == 0)
 		{
-			int put = Picture_Put(m);
+			int put;
+#ifdef __ANDROID__
+			if(m->skipReplay)
+			{
+				int64_t pts = m->frame->best_effort_timestamp;
+				if(pts == AV_NOPTS_VALUE)
+				{
+					fprintf(stderr, "ffmovie: software replay has no frame timestamps\n");
+					av_frame_unref(m->frame);
+					m->vEnded = 1;
+					break;
+				}
+				if(pts <= m->lastPts)
+				{
+					av_frame_unref(m->frame);
+					continue;
+				}
+				m->skipReplay = 0;
+			}
+#endif
+			put = Picture_Put(m);
+#ifdef __ANDROID__
+			if(m->mediacodec && put)
+			{
+				if(m->hwFrames == 0)
+				{
+					const char* format = av_get_pix_fmt_name((enum AVPixelFormat)m->frame->format);
+					fprintf(stderr, "ffmovie: MediaCodec CPU frame format %s\n", format ? format : "unknown");
+				}
+				m->lastPts = m->frame->best_effort_timestamp;
+				m->hwFrames++;
+			}
+#endif
 			av_frame_unref(m->frame);
+#ifdef __ANDROID__
+			if(m->mediacodec && !put)
+			{
+				if(Picture_Fallback(m, "returned an unusable frame"))
+					continue;
+				m->vEnded = 1;
+				break;
+			}
+#endif
 			if(put)
 				return 1;
 			continue;
 		}
+#ifdef __ANDROID__
+		if(m->mediacodec && r != AVERROR(EAGAIN) &&
+			(r != AVERROR_EOF || !m->vSent || m->hwFrames == 0) &&
+			Picture_Fallback(m, "failed or ended before producing frames"))
+			continue;
+		if(m->mediacodec && r == AVERROR(EAGAIN) && m->vSent)
+			return 0;
+#endif
 		if(r != AVERROR(EAGAIN) || m->vSent)
-		{ // the last one came, or the decoder gave up
+		{
 			m->vEnded = 1;
 			break;
 		}
-		if(NextPacket(m, 1))
+#ifdef __ANDROID__
+		if(m->replaying && Queue_Pop(&m->replay, m->pkt))
+			r = 1;
+		else if(m->pendingPacket)
 		{
-			avcodec_send_packet(m->vdec, m->pkt); // (a packet it cannot use is skipped)
+			av_packet_move_ref(m->pkt, m->pending);
+			m->pendingPacket = 0;
+			retry = 1;
+			r = 1;
+		}
+		else
+		{
+			m->replaying = 0;
+			r = NextPacket(m, 1);
+		}
+#else
+		r = NextPacket(m, 1);
+#endif
+		if(r)
+		{
+#ifdef __ANDROID__
+			if(m->mediacodec && !retry)
+			{
+				AVPacket* copy = NULL;
+				if(m->pkt->flags & AV_PKT_FLAG_KEY)
+				{
+					Queue_Free(&m->replay);
+					m->replayUsable = 1;
+				}
+				if(m->replayUsable && m->replay.bytes + (size_t)m->pkt->size <= FF_QUEUE_MAX)
+					copy = av_packet_clone(m->pkt);
+				if(m->replayUsable && (!copy || !Queue_Push(&m->replay, copy)))
+				{
+					Queue_Free(&m->replay);
+					m->replayUsable = 0;
+				}
+				av_packet_free(&copy);
+			}
+#endif
+			r = avcodec_send_packet(m->vdec, m->pkt);
+#ifdef __ANDROID__
+			if(m->mediacodec && r == AVERROR(EAGAIN))
+			{
+				av_packet_move_ref(m->pending, m->pkt);
+				m->pendingPacket = 1;
+				return 0;
+			}
+#endif
 			av_packet_unref(m->pkt);
+#ifdef __ANDROID__
+			if(m->mediacodec && r < 0)
+			{
+				if(Picture_Fallback(m, "rejected a packet"))
+					continue;
+				m->vEnded = 1;
+				break;
+			}
+#endif
 		}
 		else if(m->eof)
 		{
-			avcodec_send_packet(m->vdec, NULL);
+			r = avcodec_send_packet(m->vdec, NULL);
+#ifdef __ANDROID__
+			if(m->mediacodec && r == AVERROR(EAGAIN))
+				return 0;
+			if(m->mediacodec && r < 0 && r != AVERROR_EOF)
+			{
+				if(Picture_Fallback(m, "failed to drain"))
+					continue;
+				m->vEnded = 1;
+				break;
+			}
+#endif
 			m->vSent = 1;
 		}
 		else
@@ -437,9 +595,8 @@ static int Sound_Decode(FfMovie_t* m)
 // ---- the calls ----------------------------------------------------------------------------------
 
 // a decoder for one of the file's streams, opened; NULL when this build has none for it
-static AVCodecContext* OpenDecoder(const AVStream* st)
+static AVCodecContext* OpenNamedDecoder(const AVStream* st, const AVCodec* codec)
 {
-	const AVCodec* codec = avcodec_find_decoder(st->codecpar->codec_id);
 	AVCodecContext* c;
 	if(!codec || !(c = avcodec_alloc_context3(codec)))
 		return NULL;
@@ -449,6 +606,41 @@ static AVCodecContext* OpenDecoder(const AVStream* st)
 		avcodec_free_context(&c);
 	return c;
 }
+
+static AVCodecContext* OpenDecoder(const AVStream* st)
+{
+	return OpenNamedDecoder(st, avcodec_find_decoder(st->codecpar->codec_id));
+}
+
+#ifdef __ANDROID__
+static AVCodecContext* OpenSoftwareDecoder(const AVStream* st)
+{
+	void* iter = NULL;
+	const AVCodec* codec;
+	while((codec = av_codec_iterate(&iter)))
+		if(codec->id == st->codecpar->codec_id && av_codec_is_decoder(codec) &&
+			!(codec->capabilities & AV_CODEC_CAP_HARDWARE))
+			return OpenNamedDecoder(st, codec);
+	return NULL;
+}
+
+static AVCodecContext* OpenMediaCodec(const AVStream* st)
+{
+	const char* name = NULL;
+	switch(st->codecpar->codec_id)
+	{
+	case AV_CODEC_ID_H264: name = "h264_mediacodec"; break;
+	case AV_CODEC_ID_HEVC: name = "hevc_mediacodec"; break;
+	case AV_CODEC_ID_MPEG2VIDEO: name = "mpeg2_mediacodec"; break;
+	case AV_CODEC_ID_MPEG4: name = "mpeg4_mediacodec"; break;
+	case AV_CODEC_ID_VP8: name = "vp8_mediacodec"; break;
+	case AV_CODEC_ID_VP9: name = "vp9_mediacodec"; break;
+	case AV_CODEC_ID_AV1: name = "av1_mediacodec"; break;
+	default: return NULL;
+	}
+	return OpenNamedDecoder(st, avcodec_find_decoder_by_name(name));
+}
+#endif
 
 // a rate as frames a second; 0 when it is not one of 1 to 240
 static double RateOf(AVRational r)
@@ -473,6 +665,10 @@ void OpenBGI_FfMovieClose(void* movie)
 	}
 	Queue_Free(&m->vq);
 	Queue_Free(&m->aq);
+#ifdef __ANDROID__
+	Queue_Free(&m->replay);
+	av_packet_free(&m->pending);
+#endif
 	sws_freeContext(m->sws);
 	swr_free(&m->swr);
 	av_channel_layout_uninit(&m->swrLayout);
@@ -497,7 +693,7 @@ void* OpenBGI_FfMovieOpen(const OpenBGI_MovieFile_t* file, int w, int h, int aud
 	if(!m)
 		return NULL;
 	av_log_set_level(AV_LOG_QUIET); // (the engine says what it has to say itself)
-	m->file = *file;
+	memcpy(&m->file, file, file->size < sizeof m->file ? file->size : sizeof m->file);
 	m->w = w;
 	m->h = h;
 	m->aStream = -1;
@@ -526,11 +722,39 @@ void* OpenBGI_FfMovieOpen(const OpenBGI_MovieFile_t* file, int w, int h, int aud
 		return NULL;
 	}
 	m->vStream = av_find_best_stream(m->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
-	if(m->vStream < 0 || !(m->vdec = OpenDecoder(m->fmt->streams[m->vStream])))
+	if(m->vStream < 0)
 	{
 		OpenBGI_FfMovieClose(m);
 		return NULL;
 	}
+#ifdef __ANDROID__
+	m->replayUsable = 1;
+	m->lastPts = AV_NOPTS_VALUE;
+	m->pending = av_packet_alloc();
+	if(m->pending)
+		m->vdec = OpenMediaCodec(m->fmt->streams[m->vStream]);
+	if(m->vdec)
+	{
+		m->mediacodec = 1;
+		fprintf(stderr, "ffmovie: selected %s (MediaCodec; device may use a software codec)\n", m->vdec->codec->name);
+	}
+#endif
+#ifdef __ANDROID__
+	if(!m->vdec)
+		m->vdec = OpenSoftwareDecoder(m->fmt->streams[m->vStream]);
+#else
+	if(!m->vdec)
+		m->vdec = OpenDecoder(m->fmt->streams[m->vStream]);
+#endif
+	if(!m->vdec)
+	{
+		OpenBGI_FfMovieClose(m);
+		return NULL;
+	}
+#ifdef __ANDROID__
+	if(!m->mediacodec)
+		fprintf(stderr, "ffmovie: selected software decoder %s\n", m->vdec->codec->name);
+#endif
 	for(i = 0; i < FF_FRAMES; i++)
 	{
 		m->pic[i].pixels = (uint8_t*)malloc((size_t)w * (size_t)h * 4);

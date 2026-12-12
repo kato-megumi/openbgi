@@ -583,6 +583,39 @@ static void TestFiles(void)
 	OpenBGI_FfMovieClose(NULL);
 	if(!Movie("red.mpg", RED_MPG, path, sizeof path))
 		return;
+	// A decoder built with the extended file interface accepts an older,
+	// shorter source struct without reading beyond the caller's allocation.
+	{
+		struct OldMovieFile { uint32_t size; void* ctx; int (*read)(void*, uint8_t*, int);
+			int (*seek)(void*, int64_t); int64_t length; };
+		size_t oldSize = sizeof(struct OldMovieFile);
+		struct OldMovieFile* old = (struct OldMovieFile*)calloc(1, oldSize);
+		CHECK(old != NULL);
+		if(old)
+		{
+			f.fp = fopen(path, "rb");
+			CHECK(f.fp != NULL);
+			if(f.fp)
+			{
+				fseek(f.fp, 0, SEEK_END);
+				old->length = ftell(f.fp);
+				fseek(f.fp, 0, SEEK_SET);
+				old->size = (uint32_t)oldSize;
+				old->ctx = &f;
+				old->read = FileRead;
+				old->seek = FileSeek;
+				f.movie = OpenBGI_FfMovieOpen((const OpenBGI_MovieFile_t*)old, W, H, 1, &info);
+				CHECK(f.movie != NULL);
+				if(f.movie)
+				{
+					Play(f.movie, W, H, &p);
+					CHECK(p.pictures == 25 && p.vEnded && p.aEnded);
+				}
+				Close(&f);
+			}
+			free(old);
+		}
+	}
 	f.failAt = 0;
 	CHECK(Open(&f, path, W, H, 1, &info) == NULL);
 	Close(&f);

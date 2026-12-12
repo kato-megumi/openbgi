@@ -31,6 +31,7 @@
  * lower-cased so that matching is case-insensitive.
  */
 #include "bgi/file.h"
+#include "bgi/fs.h"
 #include "bgi/strutil.h"
 #include "bgi/core.h"
 
@@ -397,6 +398,97 @@ uint32_t ArcMgr_SizeOf(OpenBGI_t* o, FileSet_t* mgr, const char* arc, const char
 		return mgr->vt->sizeOf(o, mgr, name);
 	n = ArcMgr_NextNode(mgr);
 	return n ? ArcMgr_SizeOf(o, n, arc, name) : ARC_ERR_OPEN;
+}
+
+/* Resolve the list member while its manager is still on the engine thread.
+ * Once open, the stream keeps neither the node nor any index pointers. */
+static int ArcStream_OpenNode(OpenBGI_t* o, FileSet_t* mgr, ArcStream_t* stream, const char* arc, const char* name)
+{
+	FileSet_t* n;
+	if(!mgr->vt->matches(o, mgr, arc))
+	{
+		n = ArcMgr_NextNode(mgr);
+		return n && ArcStream_OpenNode(o, n, stream, arc, name);
+	}
+	if(mgr->vt != &FileSet_Vtbl)
+	{
+		char path[0x104];
+		if(!mgr->vt->arcNameFor(o, mgr, path, name))
+			return 0;
+		return ArcStream_OpenNode(o, mgr->inner, stream, path, name);
+	}
+	{
+		char lowered[0x104];
+		int i;
+		strcpy(lowered, name);
+		SjisStrLwr(o, lowered);
+		for(i = 0; i < mgr->count; i++)
+		{
+			const ArcEntry_t* e = &mgr->entries[i];
+			uint64_t start;
+			if(strcmp(e->name, lowered) != 0)
+				continue;
+			start = (uint64_t)mgr->dataBase + e->offset;
+			if(start + e->size > UINT32_MAX)
+				return 0;
+			stream->file = Fs_FileOpenRead(o, mgr->name);
+			if(!stream->file)
+				return 0;
+			stream->start = (uint32_t)start;
+			stream->size = e->size;
+			if(!Fs_FileSeek(stream->file, stream->start))
+			{
+				ArcStream_Close(stream);
+				return 0;
+			}
+			return 1;
+		}
+	}
+	return 0;
+}
+
+int ArcStream_Open(OpenBGI_t* o, FileSet_t* mgr, ArcStream_t* stream, const char* arc, const char* name)
+{
+	memset(stream, 0, sizeof *stream);
+	if(!mgr || !arc || !name || strlen(arc) >= 0x104 || strlen(name) >= 0x104)
+		return 0;
+	return ArcStream_OpenNode(o, mgr, stream, arc, name);
+}
+
+static uint32_t ArcStream_ReadImpl(ArcStream_t* stream, void* buf, uint32_t size, int worker)
+{
+	uint32_t got;
+	if(size > stream->size - stream->pos)
+		size = stream->size - stream->pos;
+	if(!size)
+		return 0;
+	got = worker ? Fs_FileReadWorker(stream->file, buf, size) : Fs_FileRead(stream->file, buf, size);
+	stream->pos += got;
+	return got;
+}
+
+uint32_t ArcStream_Read(ArcStream_t* stream, void* buf, uint32_t size)
+{
+	return ArcStream_ReadImpl(stream, buf, size, 0);
+}
+
+uint32_t ArcStream_ReadWorker(ArcStream_t* stream, void* buf, uint32_t size)
+{
+	return ArcStream_ReadImpl(stream, buf, size, 1);
+}
+
+int ArcStream_Seek(ArcStream_t* stream, uint32_t pos)
+{
+	if(pos > stream->size || !Fs_FileSeek(stream->file, stream->start + pos))
+		return 0;
+	stream->pos = pos;
+	return 1;
+}
+
+void ArcStream_Close(ArcStream_t* stream)
+{
+	Fs_FileClose(stream->file);
+	memset(stream, 0, sizeof *stream);
 }
 
 // "81 3C": see FileSet_Reset

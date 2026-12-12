@@ -95,6 +95,13 @@ uint32_t Host_FileRead(OpenBGI_t* o, HostFile_t* h, void* buf, uint32_t n)
 	return got;
 }
 
+/* Worker reads bypass the engine-thread performance counters. */
+uint32_t Host_FileReadWorker(OpenBGI_t* o, HostFile_t* h, void* buf, uint32_t n)
+{
+	const OpenBGI_Files_t* f = Files(o);
+	return h && f && f->read ? f->read(o->host.user, h, buf, n) : 0;
+}
+
 uint32_t Host_FileWrite(OpenBGI_t* o, HostFile_t* h, const void* buf, uint32_t n)
 {
 	const OpenBGI_Files_t* f = Files(o);

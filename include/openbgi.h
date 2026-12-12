@@ -844,8 +844,14 @@ typedef struct OpenBGI_MovieInfo
  * `length` is the file's size in bytes, -1 when it is not known (the
  * file is then read from its start to its end, without looking ahead).
  * `ctx` is handed back to both, on the engine's thread - the one the
- * decoder is called on.  The decoder keeps a copy of the struct; the
- * file stays open until its `close` has returned. */
+ * decoder is called on. The decoder keeps a copy of the struct; the
+ * file stays open until its `close` has returned.
+ *
+ * `readWorker`, when present, is an alternative for a host decoder that
+ * can guarantee its own file callbacks are safe on a worker thread. It
+ * and `seek` may be called on that worker only if all source operations
+ * are serialized and the worker is joined before decoder close returns.
+ * It does not contribute to the engine's file performance counters. */
 typedef struct OpenBGI_MovieFile
 {
 	uint32_t size; // sizeof(OpenBGI_MovieFile_t) as its maker was compiled
@@ -853,6 +859,7 @@ typedef struct OpenBGI_MovieFile
 	int (*read)(void* ctx, uint8_t* buf, int n);
 	int (*seek)(void* ctx, int64_t pos);
 	int64_t length;
+	int (*readWorker)(void* ctx, uint8_t* buf, int n); // optional; see above
 } OpenBGI_MovieFile_t;
 
 typedef struct OpenBGI_MovieDecoder

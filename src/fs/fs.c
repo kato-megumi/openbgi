@@ -692,20 +692,36 @@ void Fs_FileClose(FsFile_t* f)
 	free(f);
 }
 
-uint32_t Fs_FileRead(FsFile_t* f, void* buf, uint32_t n)
+static uint32_t FileRead(FsFile_t* f, void* buf, uint32_t n, int worker)
 {
 	if(f->os)
-		return Host_FileRead(f->o, f->os, buf, n);
+		return worker ? Host_FileReadWorker(f->o, f->os, buf, n) : Host_FileRead(f->o, f->os, buf, n);
 	if(f->pos >= f->size)
 		return 0;
 	if(n > f->size - f->pos)
 		n = f->size - f->pos;
 	if(f->mem)
 		memcpy(buf, f->mem + f->pos, n);
-	else if(!Host_FileSeek(f->o, f->stored, f->base + f->pos) || (n = Host_FileRead(f->o, f->stored, buf, n)) == 0)
-		return 0;
+	else
+	{
+		if(!Host_FileSeek(f->o, f->stored, f->base + f->pos))
+			return 0;
+		n = worker ? Host_FileReadWorker(f->o, f->stored, buf, n) : Host_FileRead(f->o, f->stored, buf, n);
+		if(!n)
+			return 0;
+	}
 	f->pos += n;
 	return n;
+}
+
+uint32_t Fs_FileRead(FsFile_t* f, void* buf, uint32_t n)
+{
+	return FileRead(f, buf, n, 0);
+}
+
+uint32_t Fs_FileReadWorker(FsFile_t* f, void* buf, uint32_t n)
+{
+	return FileRead(f, buf, n, 1);
 }
 
 uint32_t Fs_FileWrite(FsFile_t* f, const void* buf, uint32_t n)

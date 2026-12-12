@@ -123,6 +123,9 @@ def configure_line(a, tree):
         "--enable-demuxer=" + ",".join(DEMUXERS),
         "--enable-parser=" + ",".join(PARSERS),
     ]
+    if a.target_os == "android":
+        line += ["--enable-jni", "--enable-mediacodec",
+                 "--enable-decoder=h264_mediacodec,mpeg2_mediacodec"]
     if a.cc:
         line.append("--cc=" + a.cc)
     if a.cross_prefix:
@@ -171,6 +174,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--check", action="store_true", help="succeed only if the installed build matches these options")
     a = ap.parse_args()
     a.prefix = os.path.abspath(a.prefix)
     a.work = os.path.abspath(a.work)
@@ -178,6 +182,22 @@ def main():
     if a.list:
         print(" ".join(shlex.quote(x) for x in configure_line(a, os.path.join(a.work, "ffmpeg-%s" % VERSION))))
         return 0
+    line = configure_line(a, os.path.join(a.work, "ffmpeg-%s" % VERSION))
+    manifest = os.path.join(a.prefix, "openbgi-ffmpeg.txt")
+    description = ("ffmpeg %s (%s), SHA-256 %s\n" % (VERSION, URL, SHA256) +
+                   "built by tools/mkffmpeg.py of OpenBGI as static libraries under the LGPL, version 2.1 or later, with:\n\n" +
+                   " ".join(shlex.quote(x) for x in line[1:]) + "\n")
+    if a.check:
+        try:
+            with open(manifest) as f:
+                matches = f.read() == description
+        except OSError:
+            matches = False
+        libraries = ("avformat", "avcodec", "swscale", "swresample", "avutil")
+        return 0 if matches and all(os.path.isfile(os.path.join(a.prefix, "lib", "lib%s.a" % lib))
+                                    for lib in libraries) else 1
+    if os.path.exists(manifest):
+        os.remove(manifest)
     tree = source(a.work, a.tarball)
     line = configure_line(a, tree)
     build = os.path.join(a.work, "build-%s-%s" % (a.target_os, a.arch))
@@ -197,10 +217,8 @@ def main():
                 extra = os.path.join(build, "ffbuild", "config.log")
                 sys.exit("\n".join(tail) + "\nmkffmpeg: `%s` failed; the whole output is in %s%s" %
                          (step[0] if step is line else " ".join(step), log, " (and %s)" % extra if os.path.isfile(extra) else ""))
-    with open(os.path.join(a.prefix, "openbgi-ffmpeg.txt"), "w") as f:
-        f.write("ffmpeg %s (%s), SHA-256 %s\n" % (VERSION, URL, SHA256))
-        f.write("built by tools/mkffmpeg.py of OpenBGI as static libraries under the LGPL, version 2.1 or later, with:\n\n")
-        f.write(" ".join(shlex.quote(x) for x in line[1:]) + "\n")
+    with open(manifest, "w") as f:
+        f.write(description)
     if not a.keep:
         shutil.rmtree(build, ignore_errors=True)
     print("mkffmpeg: ffmpeg %s for %s %s is in %s" % (VERSION, a.target_os, a.arch, a.prefix))
